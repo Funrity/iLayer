@@ -1,0 +1,22 @@
+# Gradle / Android
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+captures/
+.cxx/
+.externalNativeBuild/
+
+# IDEs
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Host (non-Android) native builds
+/build-host/
+cmake-build-*/

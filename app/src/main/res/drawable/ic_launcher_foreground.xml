@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Three stacked layers. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#80FFFFFF"
+        android:pathData="M54,52L78,64L54,76L30,64Z" />
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M54,42L78,54L54,66L30,54Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,32L78,44L54,56L30,44Z" />
+</vector>

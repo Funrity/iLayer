@@ -1,0 +1,132 @@
+// JNI bridge between com.ilayer.RuntimeBridge (Kotlin) and the native runtime.
+//
+// The Kotlin side declares these as `@JvmStatic external fun` inside
+// `object RuntimeBridge`, which compiles to static native methods. The
+// receiver is therefore a jclass. Names and signatures must stay in sync with
+// app/src/main/java/com/ilayer/RuntimeBridge.kt:
+//
+//   nativeInitialize():       ()Z
+//   nativeShutdown():         ()Z
+//   nativeGetVersion():       ()Ljava/lang/String;
+//   nativeGetStatus():        ()Ljava/lang/String;
+//   nativeGetState():         ()I
+//   nativeGetArchitecture():  ()Ljava/lang/String;
+//   nativeGetLogs():          ()Ljava/lang/String;
+//
+// No C++ exception may cross the JNI boundary, so every entry point catches
+// everything and falls back to a safe value.
+
+#include <jni.h>
+
+#include <exception>
+#include <string>
+
+#include "logger.h"
+#include "runtime.h"
+
+namespace {
+
+constexpr const char* kTag = "jni";
+
+bool isContinuation(const std::string& s, std::size_t i) {
+    return i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80;
+}
+
+// NewStringUTF expects *modified* UTF-8: no NUL bytes and no 4-byte sequences.
+// Diagnostic text is ASCII today, but this keeps the bridge safe for any future
+// log content (file names, app names, ...). Valid 1-3 byte sequences pass
+// through; everything else becomes '?'.
+std::string toModifiedUtf8Safe(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    std::size_t i = 0;
+    while (i < in.size()) {
+        const auto c = static_cast<unsigned char>(in[i]);
+        if (c == 0) {
+            out.push_back('?');
+            ++i;
+        } else if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+        } else if (c >= 0xC2 && c <= 0xDF && isContinuation(in, i + 1)) {
+            out.append(in, i, 2);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && isContinuation(in, i + 1) && isContinuation(in, i + 2)) {
+            const auto c1 = static_cast<unsigned char>(in[i + 1]);
+            const bool overlong = (c == 0xE0 && c1 < 0xA0);
+            const bool surrogate = (c == 0xED && c1 >= 0xA0);
+            if (overlong || surrogate) {
+                out.push_back('?');
+                ++i;
+            } else {
+                out.append(in, i, 3);
+                i += 3;
+            }
+        } else {
+            out.push_back('?');
+            ++i;
+        }
+    }
+    return out;
+}
+
+// Returns nullptr (with a Java exception pending only if the JVM raised one,
+// e.g. OutOfMemoryError) on failure. The Kotlin side treats null as "".
+template <typename Fn>
+jstring stringResult(JNIEnv* env, const char* what, Fn&& fn) {
+    try {
+        const std::string value = toModifiedUtf8Safe(fn());
+        return env->NewStringUTF(value.c_str());
+    } catch (const std::exception& e) {
+        ilayer::logError(kTag, std::string(what) + " threw: " + e.what());
+    } catch (...) {
+        ilayer::logError(kTag, std::string(what) + " threw an unknown exception");
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
+    ilayer::logInfo(kTag, "libilayer_runtime loaded (runtime " + ilayer::getRuntimeVersion() + ")");
+    return JNI_VERSION_1_6;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ilayer_RuntimeBridge_nativeInitialize(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return ilayer::initializeRuntime().ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ilayer_RuntimeBridge_nativeShutdown(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return ilayer::shutdownRuntime() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeGetVersion(JNIEnv* env, jclass /*clazz*/) {
+    return stringResult(env, "getRuntimeVersion", [] { return ilayer::getRuntimeVersion(); });
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeGetStatus(JNIEnv* env, jclass /*clazz*/) {
+    return stringResult(env, "getRuntimeStatus", [] { return ilayer::getRuntimeStatus(); });
+}
+
+JNIEXPORT jint JNICALL
+Java_com_ilayer_RuntimeBridge_nativeGetState(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(ilayer::getRuntimeState());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeGetArchitecture(JNIEnv* env, jclass /*clazz*/) {
+    return stringResult(env, "getArchitecture", [] { return ilayer::getArchitecture(); });
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeGetLogs(JNIEnv* env, jclass /*clazz*/) {
+    return stringResult(env, "getRuntimeLogs", [] { return ilayer::getRuntimeLogs(); });
+}
+
+}  // extern "C"

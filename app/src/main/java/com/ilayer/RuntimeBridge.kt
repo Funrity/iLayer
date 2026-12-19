@@ -1,0 +1,76 @@
+package com.ilayer
+
+import android.util.Log
+
+/**
+ * Kotlin side of the JNI bridge to `libilayer_runtime.so`.
+ *
+ * The `native*` declarations must match jni_bridge.cpp exactly. They are
+ * `@JvmStatic external` in an `object`, which compiles to static native methods
+ * (hence `jclass` on the C++ side).
+ *
+ * Every public function is safe to call from any thread and never throws: if
+ * the library is missing or a native call fails, a safe default is returned
+ * and [lastError] describes the problem. These calls are cheap, but callers
+ * should still invoke them off the main thread.
+ */
+object RuntimeBridge {
+    private const val TAG = "RuntimeBridge"
+    private const val LIBRARY = "ilayer_runtime"
+
+    private val loadFailure: Throwable? =
+        try {
+            System.loadLibrary(LIBRARY)
+            null
+        } catch (t: Throwable) { // UnsatisfiedLinkError, SecurityException, ...
+            Log.e(TAG, "Failed to load lib$LIBRARY.so", t)
+            t
+        }
+
+    val isLoaded: Boolean get() = loadFailure == null
+
+    @Volatile
+    var lastError: String? = loadFailure?.let { "Failed to load lib$LIBRARY.so: ${it.message}" }
+        private set
+
+    fun initialize(): Boolean = guarded(false) { nativeInitialize() }
+
+    fun shutdown(): Boolean = guarded(false) { nativeShutdown() }
+
+    fun version(): String = guarded("") { nativeGetVersion().orEmpty() }
+
+    fun status(): String =
+        guarded(RuntimeState.UNAVAILABLE.label) { nativeGetStatus().orEmpty() }
+
+    fun state(): RuntimeState =
+        guarded(RuntimeState.UNAVAILABLE) { RuntimeState.fromCode(nativeGetState()) }
+
+    fun architecture(): String = guarded("") { nativeGetArchitecture().orEmpty() }
+
+    fun logs(): String = guarded("") { nativeGetLogs().orEmpty() }
+
+    private inline fun <T> guarded(fallback: T, block: () -> T): T {
+        if (!isLoaded) return fallback
+        return try {
+            block()
+        } catch (t: Throwable) { // e.g. UnsatisfiedLinkError on a signature mismatch
+            Log.e(TAG, "Native call failed", t)
+            lastError = "Native call failed: ${t.message}"
+            fallback
+        }
+    }
+
+    @JvmStatic private external fun nativeInitialize(): Boolean
+
+    @JvmStatic private external fun nativeShutdown(): Boolean
+
+    @JvmStatic private external fun nativeGetVersion(): String?
+
+    @JvmStatic private external fun nativeGetStatus(): String?
+
+    @JvmStatic private external fun nativeGetState(): Int
+
+    @JvmStatic private external fun nativeGetArchitecture(): String?
+
+    @JvmStatic private external fun nativeGetLogs(): String?
+}
