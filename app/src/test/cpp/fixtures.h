@@ -360,6 +360,7 @@ public:
         uint32_t mode = 0100755;
         bool compressedZlib = false;  // store via decmpfs inline zlib
         bool sparseMiddle = false;    // 3-block file whose middle block is a hole
+        bool noDstream = false;       // inode without a data-stream size (extents only)
     };
 
     ApfsImage() {
@@ -394,7 +395,7 @@ public:
             addXattr(id, "com.apple.decmpfs", x);
             return;
         }
-        addInode(id, pid, o.mode, data.size(), 0, true, data.size());
+        addInode(id, pid, o.mode, 0, 0, !o.noDstream, data.size());
         if (o.sparseMiddle) {
             // blocks: [0] data, [1] hole, [2] data
             const uint64_t b0 = allocData(data, 0, kBlock), b2 = allocData(data, 2 * kBlock, kBlock);

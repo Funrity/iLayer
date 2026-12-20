@@ -74,6 +74,10 @@ public:
     SourcePtr openFile(uint64_t id, std::string* error);
     bool readFile(uint64_t id, std::vector<uint8_t>& out, uint64_t maxBytes, std::string* error);
 
+    // One-line technical description of an inode (mode, size, extents, first
+    // bytes) used in diagnostic reports.
+    std::string debugDescribe(uint64_t id);
+
     // Count of unreadable B-tree nodes / blocks met so far (corruption signal).
     size_t readErrors() const { return readErrors_; }
 

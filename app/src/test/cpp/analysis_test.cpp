@@ -320,6 +320,9 @@ struct TestVolume {
         cz.mode = 0100644;
         img.addFile("/usr/share/note.txt", note, cz);
         img.addFile("/usr/share/empty", {});
+        fx::ApfsImage::FileOpts nd;
+        nd.noDstream = true;
+        img.addFile("/usr/share/nodstream", fx::buildMachO(spec({kSys})), nd);
         img.addSymlink("/lnk", "usr/libexec");
         img.addSymlink("/abs", "/sbin/launchd");
         img.addSymlink("/loop", "/loop");
@@ -378,6 +381,10 @@ void testApfs() {
     auto note = vol->resolve("/usr/share/note.txt");
     CHECK(note && vol->stat(*note) && vol->stat(*note)->compressed());
     CHECK(note && vol->readFile(*note, data, 1 << 20, &err) && data == tv.note);
+    auto nods = vol->resolve("/usr/share/nodstream");
+    CHECK(nods && vol->stat(*nods) && vol->stat(*nods)->size == 0);          // size record missing...
+    CHECK(nods && vol->openFile(*nods, &err) && vol->openFile(*nods, &err)->size() == 4096);  // ...extent end used
+    CHECK(nods && contains(vol->debugDescribe(*nods), "head=cffaedfe"));
     auto empty = vol->resolve("/usr/share/empty");
     CHECK(empty && vol->readFile(*empty, data, 1 << 20, &err) && data.empty());
     auto dirAsFile = vol->resolve("/usr");

@@ -4,6 +4,7 @@
 // finding and the analysis continues with what it still can do.
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -79,25 +80,60 @@ struct Scanner {
     size_t scanned = 0;
     size_t machoCount = 0;
     size_t unreadable = 0;
+    // Why files were not reported (diagnostics for "found too few programs").
+    std::map<std::string, size_t> rejected;
+    std::vector<std::string> rejectSamples;
+    void reject(const std::string& reason, const std::string& path, const std::string& detail = "") {
+        ++rejected[reason];
+        if (rejectSamples.size() < 30) rejectSamples.push_back(path + ": " + reason + (detail.empty() ? "" : " (" + detail + ")"));
+    }
     bool stop() const { return ctx.cancelled() || scanned >= kMaxCandidatesScanned; }
 
     // Inspects one file: returns true if it was a Mach-O executable.
     bool inspectExecutable(uint64_t id, const std::string& fullPath, const std::string& kind,
                            const std::string& title, const std::string& subtitle) {
-        if (!seenPaths.insert(fullPath).second) return false;
+        if (seenPaths.count(fullPath)) return false;
         ++scanned;
         std::string err;
         const auto st = vol.stat(id);
-        if (!st || !st->isRegular() || st->size < 64) return false;
+        if (!st) {
+            reject("no inode record", fullPath);
+            return false;
+        }
+        if (!st->isRegular()) {
+            reject("not a regular file", fullPath, "mode " + std::to_string(st->mode));
+            return false;
+        }
         auto file = vol.openFile(id, &err);
         if (!file) {
             ++unreadable;
+            reject("cannot open", fullPath, err);
+            return false;
+        }
+        if (file->size() < 64) {
+            reject("smaller than 64 bytes", fullPath, "size " + std::to_string(file->size()));
             return false;
         }
         const MachOInfo mach = peekMachO(*file);
-        if (!mach.valid) return false;
+        if (!mach.valid) {
+            std::string head;
+            uint8_t b[8] = {0};
+            if (file->read(0, b, 8)) {
+                char hex[4];
+                for (uint8_t v : b) {
+                    std::snprintf(hex, sizeof(hex), "%02x", v);
+                    head += hex;
+                }
+            }
+            reject("not a readable Mach-O", fullPath, "head " + head + ", " + mach.error);
+            return false;
+        }
         const MachOSlice* slice = mach.preferred();
-        if (!slice || slice->fileType != 2) return false;  // executables only
+        if (!slice || slice->fileType != 2) {
+            reject("Mach-O but not an executable", fullPath, slice ? std::string(fileTypeName(slice->fileType)) : "no slice");
+            return false;  // executables only
+        }
+        seenPaths.insert(fullPath);  // only recognized programs are final; others may be retried
         ++machoCount;
         Classification cls = classifyMachO(mach, true);
 
@@ -396,7 +432,7 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
     }
 
     // ------------------------------------------------------------ executables --
-    Scanner scan{*vol, r, ctx, {}, {}, 0, 0, 0};
+    Scanner scan{*vol, r, ctx, {}, {}, 0, 0, 0, {}, {}};
     ctx.setStage("Reading launch daemons", 0.3);
     scan.scanLaunchDaemons();
 
@@ -416,6 +452,21 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
         if (const auto id = vol->resolve("/sbin/launchd")) scan.inspectExecutable(*id, "/sbin/launchd", "daemon", "launchd", "");
     }
 
+    // Probes of well-known files: shows exactly how the filesystem reader sees them.
+    for (const char* probe : {"/sbin/launchd", "/usr/sbin/fairplayd.H2", "/usr/libexec/lsd"}) {
+        if (const auto id = vol->resolve(probe)) r.log.push_back(std::string("probe ") + probe + " -> " + vol->debugDescribe(*id));
+        else r.log.push_back(std::string("probe ") + probe + " -> not found by path lookup");
+    }
+    if (!scan.rejected.empty()) {
+        std::string why;
+        for (const auto& [reason, n] : scan.rejected) why += (why.empty() ? "" : "; ") + reason + ": " + std::to_string(n);
+        r.log.push_back("rejected files by reason: " + why);
+        for (const auto& line : scan.rejectSamples) r.log.push_back("rejected " + line);
+        if (scan.machoCount * 4 < scan.scanned) {
+            r.warn("Only " + std::to_string(scan.machoCount) + " of " + std::to_string(scan.scanned) +
+                   " inspected files were recognized as programs (" + why + "). Details are in the report log.");
+        }
+    }
     r.fact("Executables found", std::to_string(scan.machoCount) + " (of " + std::to_string(scan.scanned) + " files inspected)");
     if (scan.scanned >= kMaxCandidatesScanned) r.warn("The scan stopped after " + std::to_string(kMaxCandidatesScanned) + " files.");
     if (scan.unreadable > 0) r.warn(std::to_string(scan.unreadable) + " files could not be read (compressed with an unsupported method or damaged).");

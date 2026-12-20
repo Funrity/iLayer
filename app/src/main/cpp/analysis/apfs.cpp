@@ -4,6 +4,7 @@
 
 #include <strings.h>
 
+#include <cstdio>
 #include <algorithm>
 
 // Provided by the vendored LZFSE sources (plain C).
@@ -677,7 +678,52 @@ SourcePtr ApfsVolume::openFile(uint64_t id, std::string* error) {
     fe.reserve(ex.size());
     for (const auto& e : ex) fe.push_back({e.logical, e.length, e.phys});
     std::sort(fe.begin(), fe.end(), [](const FileExtent& a, const FileExtent& b) { return a.logical < b.logical; });
-    return std::make_shared<ExtentSource>(part_, blockSize_, std::move(fe), st->size);
+    uint64_t size = st->size;
+    if (size == 0 && !fe.empty()) {
+        // No (or unparsable) data-stream size: fall back to the end of the last extent.
+        size = fe.back().logical + fe.back().length;
+    }
+    return std::make_shared<ExtentSource>(part_, blockSize_, std::move(fe), size);
+}
+
+std::string ApfsVolume::debugDescribe(uint64_t id) {
+    char buf[256];
+    const auto st = stat(id);
+    if (!st) return "inode " + std::to_string(id) + ": no inode record";
+    std::snprintf(buf, sizeof(buf), "inode %llu: mode=0%o size=%llu bsdflags=0x%x dataId=%llu",
+                  static_cast<unsigned long long>(id), st->mode, static_cast<unsigned long long>(st->size), st->bsdFlags,
+                  static_cast<unsigned long long>(st->dataId));
+    std::string out = buf;
+    std::vector<Extent> ex;
+    const bool extOk = readExtents(st->dataId, ex);
+    out += " extents=" + std::to_string(ex.size()) + (extOk ? "" : "(scan failed)");
+    if (!ex.empty()) {
+        std::snprintf(buf, sizeof(buf), " first=[logical %llu len %llu phys %llu]", static_cast<unsigned long long>(ex[0].logical),
+                      static_cast<unsigned long long>(ex[0].length), static_cast<unsigned long long>(ex[0].phys));
+        out += buf;
+    }
+    std::vector<uint8_t> dm;
+    if (getXattr(id, "com.apple.decmpfs", dm, 1u << 16) && dm.size() >= 8) {
+        out += " decmpfs-type=" + std::to_string(le32(dm.data() + 4));
+    }
+    std::string err;
+    if (auto src = openFile(id, &err)) {
+        uint8_t head[16] = {0};
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(16, src->size()));
+        if (n > 0 && src->read(0, head, n)) {
+            out += " head=";
+            for (size_t i = 0; i < n; ++i) {
+                std::snprintf(buf, sizeof(buf), "%02x", head[i]);
+                out += buf;
+            }
+        } else {
+            out += " head=<unreadable>";
+        }
+        out += " openedSize=" + std::to_string(src->size());
+    } else {
+        out += " open-failed: " + err;
+    }
+    return out;
 }
 
 bool ApfsVolume::readFile(uint64_t id, std::vector<uint8_t>& out, uint64_t maxBytes, std::string* error) {
