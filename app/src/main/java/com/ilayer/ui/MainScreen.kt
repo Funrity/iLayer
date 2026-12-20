@@ -47,6 +47,7 @@ fun MainScreen(
     onInitialize: () -> Unit,
     onShutdown: () -> Unit,
     onOpenAnalyze: () -> Unit,
+    onOpenLoader: () -> Unit,
     onOpenConsole: () -> Unit,
     onOpenAbout: () -> Unit,
 ) {
@@ -79,6 +80,11 @@ fun MainScreen(
                     title = "Analyze IPA / IPSW",
                     subtitle = "Choose a firmware or app file and see what is inside",
                     onClick = onOpenAnalyze,
+                )
+                NavigationCard(
+                    title = "Mach-O loader test",
+                    subtitle = "Load and run built-in arm64 test programs",
+                    onClick = onOpenLoader,
                 )
                 NavigationCard(
                     title = "Runtime Console",
@@ -115,7 +121,7 @@ private fun Header(appVersion: String) {
             modifier = Modifier.padding(top = 8.dp),
         ) {
             Text(
-                text = "Version $appVersion · Stage 2",
+                text = "Version $appVersion · Stage 3",
                 style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             )

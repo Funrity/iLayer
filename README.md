@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.3.0 — Stage 2: Mach-O analysis**
+**Version 0.4.0 — Stage 3: Mach-O loader (self-test)**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually
@@ -39,6 +39,24 @@ by the library that provides them, Objective-C classes it uses and defines,
 Swift / Objective-C metadata, code signature and fixup format. For a firmware
 the report also lists the **functions and classes imported by the most apps**:
 the first things the loader and the runtime have to provide.
+
+## What Stage 3 adds
+
+A Mach-O loader (`app/src/main/cpp/loader`): it maps an arm64 image into memory,
+applies rebases and binds (classic dyld opcodes and chained fixups), binds
+imports to a tiny libSystem replacement and runs `main` on a guest thread.
+Imports nobody provides are bound to trap addresses, so a call to a missing
+function stops with `unresolved import _name` instead of a random crash.
+
+For now it runs only three small test programs built into the app
+(`app/src/test/fixtures/macho`, rebuilt by `build.sh` with clang and ld64.lld, no
+Apple SDK). Use **Mach-O loader test** in the app to run them on your device.
+
+Limits: no arm64e (pointer authentication; the loader refuses such images, and
+many phones, as far as I know the Pixel 7 among them, lack the CPU feature),
+no initializers, thread-locals, variadic libc functions, Objective-C setup or
+dependent libraries yet. Real apps will stop at their first missing import;
+Stage 2's import report shows what that list looks like.
 
 ## Goals
 

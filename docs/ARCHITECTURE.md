@@ -118,3 +118,24 @@ from Stage 0.
   library is linked with 16 KB alignment.
 
 None of these are addressed in Stage 0.
+
+## Loader (Stage 3)
+
+`loader/loader.{h,cpp}`: `loadImage(source, slice, resolver)` reserves address
+space, copies segments, runs rebase / bind / lazy-bind opcode streams or chained
+fixups (pointer formats 2 and 6), asks the `SymbolResolver` for each import and
+finally applies page protections. Unresolved imports are bound into a PROT_NONE
+trap region (16 bytes per symbol) so a fault address identifies the symbol.
+
+`loader/libsystem_shim.cpp` is the resolver for the libSystem family: a small
+table of C functions (`puts`, `write`, `malloc`, `strlen`, `exit`, ...). Darwin
+and Linux AArch64 share the calling convention for non-variadic functions;
+variadic ones (printf) need a different treatment and are not provided.
+
+`loader/runner.cpp` runs `main` on a pthread with its own signal stack. SIGSEGV /
+SIGILL / SIGBUS / SIGFPE handlers (chained to the previous handlers for faults
+outside guest code) turn crashes into a `RunResult`; `exit()` unwinds with
+`siglongjmp`. Execution exists only on ARM64 Linux / Android builds.
+
+`loader/selftest.cpp` ties it together for the app (JNI `nativeRunLoaderSelfTest`)
+and the tests (`ilayer_loader_test`).

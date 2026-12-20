@@ -10,6 +10,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.ilayer.AnalysisViewModel
+import com.ilayer.LoaderViewModel
 import com.ilayer.RuntimeViewModel
 
 private object Routes {
@@ -17,12 +18,14 @@ private object Routes {
     const val CONSOLE = "console"
     const val ABOUT = "about"
     const val ANALYZE = "analyze"
+    const val LOADER = "loader"
 }
 
 @Composable
 fun ILayerApp(
     viewModel: RuntimeViewModel = viewModel(),
     analysisViewModel: AnalysisViewModel = viewModel(),
+    loaderViewModel: LoaderViewModel = viewModel(),
 ) {
     val navController = rememberNavController()
     val info by viewModel.info.collectAsState()
@@ -38,6 +41,7 @@ fun ILayerApp(
                 onInitialize = viewModel::initializeRuntime,
                 onShutdown = viewModel::shutdownRuntime,
                 onOpenAnalyze = { navController.navigate(Routes.ANALYZE) },
+                onOpenLoader = { navController.navigate(Routes.LOADER) },
                 onOpenConsole = { navController.navigate(Routes.CONSOLE) },
                 onOpenAbout = { navController.navigate(Routes.ABOUT) },
             )
@@ -45,6 +49,12 @@ fun ILayerApp(
         composable(Routes.ANALYZE) {
             AnalyzeScreen(
                 viewModel = analysisViewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+        composable(Routes.LOADER) {
+            LoaderScreen(
+                viewModel = loaderViewModel,
                 onBack = { navController.popBackStack() },
             )
         }

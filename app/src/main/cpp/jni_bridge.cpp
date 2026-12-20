@@ -15,6 +15,7 @@
 //   nativeAnalyze(int, String):  (ILjava/lang/String;)Ljava/lang/String;
 //   nativeAnalysisProgress(): ()Ljava/lang/String;
 //   nativeCancelAnalysis():   ()V
+//   nativeRunLoaderSelfTest(): ()Ljava/lang/String;   (JSON: allPassed, executionAvailable, text)
 //
 // No C++ exception may cross the JNI boundary, so every entry point catches
 // everything and falls back to a safe value.
@@ -25,6 +26,7 @@
 #include <string>
 
 #include "analysis/session.h"
+#include "loader/selftest.h"
 #include "logger.h"
 #include "runtime.h"
 
@@ -157,6 +159,13 @@ Java_com_ilayer_RuntimeBridge_nativeAnalysisProgress(JNIEnv* env, jclass /*clazz
 JNIEXPORT void JNICALL
 Java_com_ilayer_RuntimeBridge_nativeCancelAnalysis(JNIEnv* /*env*/, jclass /*clazz*/) {
     ilayer::analysis::cancelAnalysis();
+}
+
+// Loads (and, on ARM64 devices, runs) the embedded Mach-O test programs.
+// Blocking; call from a worker thread.
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeRunLoaderSelfTest(JNIEnv* env, jclass /*clazz*/) {
+    return stringResult(env, "runLoaderSelfTest", [] { return ilayer::loader::runLoaderSelfTest().toJson(); });
 }
 
 }  // extern "C"

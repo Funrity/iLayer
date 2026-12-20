@@ -4,7 +4,7 @@
 # and, via the top-level CMakeLists.txt, for host-side builds of the tests.
 cmake_minimum_required(VERSION 3.22.1)
 
-project(ilayer_native VERSION 0.3.0 LANGUAGES C CXX)
+project(ilayer_native VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -70,17 +70,32 @@ add_library(ilayer_analysis STATIC
     analysis/ipsw_analyzer.cpp
     analysis/session.cpp
 )
+
+# ---------------------------------------------------------------------------
+# ilayer_loader: Stage 3 Mach-O loader, libSystem shim and guest runner.
+# ---------------------------------------------------------------------------
+add_library(ilayer_loader STATIC
+    loader/loader.cpp
+    loader/libsystem_shim.cpp
+    loader/runner.cpp
+    loader/selftest.cpp
+)
+target_link_libraries(ilayer_loader PUBLIC ilayer_analysis)
+
 target_include_directories(ilayer_analysis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/analysis)
 target_link_libraries(ilayer_analysis PUBLIC ilayer_core ilayer_lzfse ${ILAYER_ZLIB})
 set_target_properties(ilayer_analysis PROPERTIES POSITION_INDEPENDENT_CODE ON)
 ilayer_enable_warnings(ilayer_analysis)
+
+set_target_properties(ilayer_loader PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ilayer_enable_warnings(ilayer_loader)
 
 # ---------------------------------------------------------------------------
 # ilayer_runtime: the shared library loaded by System.loadLibrary().
 # ---------------------------------------------------------------------------
 if(ANDROID OR ILAYER_HOST_JNI)
     add_library(ilayer_runtime SHARED jni_bridge.cpp)
-    target_link_libraries(ilayer_runtime PRIVATE ilayer_analysis ilayer_core ilayer_lzfse ${ILAYER_ZLIB})
+    target_link_libraries(ilayer_runtime PRIVATE ilayer_loader ilayer_analysis ilayer_core ilayer_lzfse ${ILAYER_ZLIB})
     ilayer_enable_warnings(ilayer_runtime)
 
     if(ANDROID)

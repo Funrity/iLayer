@@ -1,0 +1,33 @@
+// Stage 3: runs the entry point of a loaded image on a dedicated guest thread and
+// turns exits and crashes into a result instead of killing the host process.
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "loader.h"
+
+namespace ilayer::loader {
+
+struct RunResult {
+    bool started = false;    // false: execution is not possible here (see `error`)
+    bool completed = false;  // main returned or the program called exit()
+    int exitCode = 0;
+    bool crashed = false;
+    std::string crash;       // e.g. "SIGSEGV at 0x...: unresolved import _foo"
+    std::string output;      // everything the program wrote to stdout / stderr
+    std::string error;
+};
+
+// True when this build can execute ARM64 code (ARM64 Linux / Android hosts).
+bool canExecuteGuestCode();
+
+// Calls main(argc, argv, envp, apple) of `image`. Blocks until it finishes.
+RunResult runMain(LoadedImage& image, const std::vector<std::string>& args);
+
+// Used by the libSystem shim (called from guest code on the guest thread).
+[[noreturn]] void guestExit(int code);
+[[noreturn]] void guestFatal(const std::string& message);
+void guestWrite(int fd, const void* data, size_t n);
+
+}  // namespace ilayer::loader

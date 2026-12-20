@@ -62,6 +62,13 @@ object RuntimeBridge {
 
     fun cancelAnalysis() = guarded(Unit) { nativeCancelAnalysis() }
 
+    /**
+     * Stage 3: loads (and on ARM64 devices runs) the embedded Mach-O test
+     * programs. Blocking: call from a background thread. Returns JSON with
+     * allPassed, executionAvailable and text, or "" on failure.
+     */
+    fun runLoaderSelfTest(): String = guarded("") { nativeRunLoaderSelfTest().orEmpty() }
+
     private inline fun <T> guarded(fallback: T, block: () -> T): T {
         if (!isLoaded) return fallback
         return try {
@@ -92,4 +99,6 @@ object RuntimeBridge {
     @JvmStatic private external fun nativeAnalysisProgress(): String?
 
     @JvmStatic private external fun nativeCancelAnalysis()
+
+    @JvmStatic private external fun nativeRunLoaderSelfTest(): String?
 }

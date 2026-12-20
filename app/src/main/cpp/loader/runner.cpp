@@ -1,0 +1,197 @@
+#include "runner.h"
+
+#include <cstdlib>
+#include <mutex>
+
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+
+#include <cstdio>
+#include <cstring>
+#define ILAYER_CAN_EXECUTE 1
+#else
+#define ILAYER_CAN_EXECUTE 0
+#endif
+
+namespace ilayer::loader {
+
+#if ILAYER_CAN_EXECUTE
+
+namespace {
+
+struct GuestCtx {
+    sigjmp_buf jb;
+    LoadedImage* image = nullptr;
+    int exitCode = 0;
+    bool exited = false;
+    bool crashed = false;
+    std::string crash;
+    std::string output;
+    std::vector<std::string> args;
+    bool done = false;
+};
+
+thread_local GuestCtx* tl_ctx = nullptr;
+
+struct sigaction g_old[32];
+const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
+
+void onSignal(int sig, siginfo_t* info, void* ucv) {
+    GuestCtx* ctx = tl_ctx;
+    if (!ctx) {  // not a guest fault: hand it to whoever was installed before us
+        const struct sigaction& old = g_old[sig];
+        if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) {
+            old.sa_sigaction(sig, info, ucv);
+            return;
+        }
+        if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN && old.sa_handler) {
+            old.sa_handler(sig);
+            return;
+        }
+        signal(sig, SIG_DFL);  // returning re-executes the faulting instruction -> default action
+        return;
+    }
+    const ucontext_t* uc = static_cast<const ucontext_t*>(ucv);
+    const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+    const uintptr_t lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(info->si_addr);
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%s at address 0x%llx, pc 0x%llx, lr 0x%llx",
+                  sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" : sig == SIGILL ? "SIGILL" : sig == SIGFPE ? "SIGFPE" : "SIGTRAP",
+                  static_cast<unsigned long long>(addr), static_cast<unsigned long long>(pc), static_cast<unsigned long long>(lr));
+    std::string msg = buf;
+    std::string why = ctx->image->describeAddress(pc);
+    if (why.empty() || why.rfind("image+", 0) == 0) {
+        const std::string w2 = ctx->image->describeAddress(addr);
+        if (!w2.empty() && (why.empty() || w2.rfind("unresolved", 0) == 0)) why = w2;
+    }
+    if (!why.empty()) msg += ": " + why;
+    if (const std::string l = ctx->image->describeAddress(lr); !l.empty() && l.rfind("image+", 0) == 0) msg += " (called from " + l + ")";
+    ctx->crash = msg;
+    ctx->crashed = true;
+    siglongjmp(ctx->jb, 2);
+}
+
+void installHandlers() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (int sig : kSignals) {
+            struct sigaction sa;
+            std::memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = onSignal;
+            sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sig, &sa, &g_old[sig]);
+        }
+    });
+}
+
+void* guestThread(void* arg) {
+    auto* ctx = static_cast<GuestCtx*>(arg);
+    // Own signal stack: a stack overflow in the guest must still reach the handler.
+    static constexpr size_t kAltSize = 64 * 1024;
+    stack_t ss;
+    ss.ss_sp = mmap(nullptr, kAltSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ss.ss_size = kAltSize;
+    ss.ss_flags = 0;
+    if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, nullptr);
+
+    tl_ctx = ctx;
+    if (sigsetjmp(ctx->jb, 1) == 0) {
+        std::vector<char*> argv;
+        for (auto& a : ctx->args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        char* envp[] = {nullptr};
+        char* apple[] = {nullptr};
+        using MainFn = int (*)(int, char**, char**, char**);
+        auto fn = reinterpret_cast<MainFn>(ctx->image->entryPoint());
+        ctx->exitCode = fn(static_cast<int>(ctx->args.size()), argv.data(), envp, apple);
+        ctx->exited = true;
+    }
+    tl_ctx = nullptr;
+    if (ss.ss_sp != MAP_FAILED) {
+        stack_t off;
+        off.ss_flags = SS_DISABLE;
+        off.ss_sp = nullptr;
+        off.ss_size = 0;
+        sigaltstack(&off, nullptr);
+        munmap(ss.ss_sp, kAltSize);
+    }
+    ctx->done = true;
+    return nullptr;
+}
+
+}  // namespace
+
+bool canExecuteGuestCode() { return true; }
+
+RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
+    RunResult r;
+    if (!image.hasMain()) {
+        r.error = "the image has no entry point (LC_MAIN)";
+        return r;
+    }
+    installHandlers();
+    GuestCtx ctx;
+    ctx.image = &image;
+    ctx.args = args.empty() ? std::vector<std::string>{"guest"} : args;
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4u << 20);
+    pthread_t th;
+    const int rc = pthread_create(&th, &attr, guestThread, &ctx);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        r.error = "cannot create the guest thread";
+        return r;
+    }
+    r.started = true;
+    pthread_join(th, nullptr);
+    r.completed = ctx.exited && !ctx.crashed;
+    r.exitCode = ctx.exitCode;
+    r.crashed = ctx.crashed;
+    r.crash = ctx.crash;
+    r.output = ctx.output;
+    return r;
+}
+
+void guestWrite(int, const void* data, size_t n) {
+    if (tl_ctx && data) tl_ctx->output.append(static_cast<const char*>(data), n);
+}
+
+void guestExit(int code) {
+    if (!tl_ctx) std::abort();
+    tl_ctx->exitCode = code;
+    tl_ctx->exited = true;
+    siglongjmp(tl_ctx->jb, 1);
+}
+
+void guestFatal(const std::string& message) {
+    if (!tl_ctx) std::abort();
+    tl_ctx->crashed = true;
+    tl_ctx->crash = message;
+    siglongjmp(tl_ctx->jb, 3);
+}
+
+#else  // ----------------------------------------------------------- no ARM64 host
+
+bool canExecuteGuestCode() { return false; }
+
+RunResult runMain(LoadedImage&, const std::vector<std::string>&) {
+    RunResult r;
+    r.error = "this build cannot execute ARM64 code (host is not ARM64 Linux/Android)";
+    return r;
+}
+
+void guestWrite(int, const void*, size_t) {}
+void guestExit(int) { std::abort(); }
+void guestFatal(const std::string&) { std::abort(); }
+
+#endif
+
+}  // namespace ilayer::loader
