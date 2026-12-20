@@ -9,6 +9,7 @@
 
 // Provided by the vendored LZFSE sources (plain C).
 extern "C" size_t lzvn_decode_buffer(void* dst, size_t dst_size, const void* src, size_t src_size);
+extern "C" size_t lzfse_decode_buffer(uint8_t* dst, size_t dst_size, const uint8_t* src, size_t src_size, void* scratch);
 
 namespace ilayer::analysis {
 
@@ -615,6 +616,60 @@ std::optional<uint64_t> ApfsVolume::resolve(std::string_view path, bool followFi
     return cur;
 }
 
+namespace {
+
+uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+
+// Decodes one 64 KiB decmpfs block. `kind`: 4 = zlib, 8 = lzvn, 12 = lzfse.
+bool decodeBlock(uint32_t kind, const uint8_t* src, size_t n, uint8_t* dst, size_t want) {
+    if (n == 0) return false;
+    if (kind == 4) {
+        if ((src[0] & 0x0F) == 0x0F) return n - 1 >= want && (std::memcpy(dst, src + 1, want), true);
+        uLongf dl = static_cast<uLongf>(want);
+        return uncompress(dst, &dl, src, static_cast<uLong>(n)) == Z_OK && dl == want;
+    }
+    if (src[0] == 0x06) return n - 1 >= want && (std::memcpy(dst, src + 1, want), true);
+    if (kind == 8) return lzvn_decode_buffer(dst, want, src, n) == want;
+    return lzfse_decode_buffer(dst, want, src, n, nullptr) == want;
+}
+
+// Block layouts of Apple's compressed-file resource fork (all offsets validated).
+bool decodeResourceFork(uint32_t type, const std::vector<uint8_t>& rf, std::vector<uint8_t>& out) {
+    constexpr size_t kBlock = 64 * 1024;
+    const size_t usize = out.size();
+    if (usize == 0) return true;
+    if (type == 10) return rf.size() >= usize && (std::memcpy(out.data(), rf.data(), usize), true);
+    const size_t blocks = (usize + kBlock - 1) / kBlock;
+    std::vector<std::pair<size_t, size_t>> table;  // absolute offset, size
+    if (type == 4) {
+        if (rf.size() < 0x110) return false;
+        const size_t dataOff = be32(rf.data());
+        if (dataOff + 8 > rf.size()) return false;
+        const uint8_t* t = rf.data() + dataOff + 4;  // offsets are relative to here
+        const size_t avail = rf.size() - (dataOff + 4);
+        const size_t n = le32(t);
+        if (n != blocks || 4 + n * 8 > avail) return false;
+        for (size_t i = 0; i < n; ++i) table.emplace_back(dataOff + 4 + le32(t + 4 + i * 8), le32(t + 8 + i * 8));
+    } else {  // 8 and 12: (blocks + 1) little-endian offsets at the start of the fork
+        if (rf.size() < (blocks + 1) * 4) return false;
+        for (size_t i = 0; i < blocks; ++i) {
+            const size_t a = le32(rf.data() + i * 4), b = le32(rf.data() + (i + 1) * 4);
+            if (b < a) return false;
+            table.emplace_back(a, b - a);
+        }
+    }
+    const uint32_t kind = type == 4 ? 4 : (type == 8 ? 8 : 12);
+    for (size_t i = 0; i < blocks; ++i) {
+        const size_t off = table[i].first, len = table[i].second;
+        if (off > rf.size() || len > rf.size() - off) return false;
+        const size_t want = std::min(kBlock, usize - i * kBlock);
+        if (!decodeBlock(kind, rf.data() + off, len, out.data() + i * kBlock, want)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 SourcePtr ApfsVolume::openFile(uint64_t id, std::string* error) {
     const auto st = stat(id);
     if (!st) {
@@ -658,6 +713,13 @@ SourcePtr ApfsVolume::openFile(uint64_t id, std::string* error) {
             }
         } else if (type == 9) {  // inline raw
             ok = plen >= usize && (std::memcpy(out.data(), payload, out.size()), true);
+        } else if (type == 4 || type == 8 || type == 10 || type == 12) {  // data in the resource fork
+            std::vector<uint8_t> rf;
+            if (!getXattr(id, "com.apple.ResourceFork", rf, 512ull << 20)) {
+                setError(error, "compressed file without a readable resource fork");
+                return nullptr;
+            }
+            ok = decodeResourceFork(type, rf, out);
         } else {
             setError(error, "unsupported decmpfs compression type " + std::to_string(type));
             return nullptr;

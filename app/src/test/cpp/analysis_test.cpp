@@ -305,6 +305,7 @@ struct TestVolume {
     fx::ApfsImage img;
     Bytes bigFile = randomBytes(10000, 77);
     Bytes sparse = randomBytes(3 * 4096, 78);
+    Bytes rsrcData = Bytes(70000);
     Bytes note = fx::toBytes("compressed text, repeated: abcabcabcabcabcabcabcabcabcabc");
 
     TestVolume() {
@@ -319,6 +320,11 @@ struct TestVolume {
         cz.compressedZlib = true;
         cz.mode = 0100644;
         img.addFile("/usr/share/note.txt", note, cz);
+        for (size_t i = 0; i < rsrcData.size(); ++i) rsrcData[i] = static_cast<uint8_t>("iLayer resource fork "[i % 21]);
+        fx::ApfsImage::FileOpts rz;
+        rz.compressedRsrc = true;
+        rz.mode = 0100644;
+        img.addFile("/usr/share/rsrc.txt", rsrcData, rz);
         img.addFile("/usr/share/empty", {});
         fx::ApfsImage::FileOpts nd;
         nd.noDstream = true;
@@ -381,6 +387,8 @@ void testApfs() {
     auto note = vol->resolve("/usr/share/note.txt");
     CHECK(note && vol->stat(*note) && vol->stat(*note)->compressed());
     CHECK(note && vol->readFile(*note, data, 1 << 20, &err) && data == tv.note);
+    auto rs = vol->resolve("/usr/share/rsrc.txt");  // decmpfs type 4, two 64 KiB blocks
+    CHECK(rs && vol->readFile(*rs, data, 1 << 20, &err) && data == tv.rsrcData);
     auto nods = vol->resolve("/usr/share/nodstream");
     CHECK(nods && vol->stat(*nods) && vol->stat(*nods)->size == 0);          // size record missing...
     CHECK(nods && vol->openFile(*nods, &err) && vol->openFile(*nods, &err)->size() == 4096);  // ...extent end used

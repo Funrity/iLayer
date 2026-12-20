@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Window theme only; all visible UI is drawn by Compose Material 3. -->
-    <style name="Theme.ILayer" parent="android:Theme.DeviceDefault.DayNight" />
+    <!-- Window theme only; all visible UI is drawn by Compose Material 3.
+         The system action bar must be off, otherwise it draws a second "iLayer" title. -->
+    <style name="Theme.ILayer" parent="android:Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
 </resources>

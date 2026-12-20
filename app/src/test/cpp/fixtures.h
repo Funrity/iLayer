@@ -359,6 +359,7 @@ public:
     struct FileOpts {
         uint32_t mode = 0100755;
         bool compressedZlib = false;  // store via decmpfs inline zlib
+        bool compressedRsrc = false;  // decmpfs type 4: zlib blocks in the resource fork
         bool sparseMiddle = false;    // 3-block file whose middle block is a hole
         bool noDstream = false;       // inode without a data-stream size (extents only)
     };
@@ -387,6 +388,32 @@ public:
         const uint64_t pid = mkdir(slash == 0 ? "/" : path.substr(0, slash));
         const uint64_t id = nextId_++;
         addDirRec(pid, path.substr(slash + 1), id, 8);
+        if (o.compressedRsrc) {
+            addInode(id, pid, o.mode, data.size(), 0x20, false, 0);
+            Bytes x = toBytes("fpmc");
+            p32(x, 4); p64(x, data.size());
+            addXattr(id, "com.apple.decmpfs", x);
+            const size_t kBlk = 65536, n = (data.size() + kBlk - 1) / kBlk;
+            std::vector<Bytes> blocks;
+            for (size_t i = 0; i < n; ++i) {
+                const size_t len = std::min(kBlk, data.size() - i * kBlk);
+                blocks.push_back(zlibCompress(Bytes(data.begin() + i * kBlk, data.begin() + i * kBlk + len)));
+            }
+            Bytes table;
+            p32(table, static_cast<uint32_t>(n));
+            size_t off = 4 + n * 8, total = off;
+            for (const auto& b : blocks) { p32(table, static_cast<uint32_t>(off)); p32(table, static_cast<uint32_t>(b.size())); off += b.size(); }
+            for (const auto& b : blocks) append(table, b);
+            total = table.size();
+            Bytes rf;
+            auto be = [&](uint32_t v) { for (int sh = 24; sh >= 0; sh -= 8) rf.push_back(static_cast<uint8_t>(v >> sh)); };
+            be(0x100); be(0x100 + 4 + static_cast<uint32_t>(total)); be(static_cast<uint32_t>(total) + 4); be(0);
+            rf.resize(0x100, 0);
+            be(static_cast<uint32_t>(total));
+            append(rf, table);
+            addXattr(id, "com.apple.ResourceFork", rf);
+            return;
+        }
         if (o.compressedZlib) {
             addInode(id, pid, o.mode, data.size(), 0x20, false, 0);
             Bytes x = toBytes("fpmc");

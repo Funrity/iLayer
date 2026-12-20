@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.2.0 — Stage 1: IPA / IPSW analysis**
+**Version 0.2.1 — Stage 1: IPA / IPSW analysis**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually
