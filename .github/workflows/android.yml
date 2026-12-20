@@ -30,6 +30,15 @@ jobs:
         run: cmake --build build-host
       - name: Test
         run: ctest --test-dir build-host --output-on-failure
+      - name: Build with AddressSanitizer and UBSan
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan
+      - name: Test under sanitizers (with extra fuzzing)
+        run: ILAYER_FUZZ_SCALE=5 ctest --test-dir build-asan --output-on-failure
 
   build:
     name: Build debug APK

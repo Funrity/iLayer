@@ -9,16 +9,21 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.ilayer.AnalysisViewModel
 import com.ilayer.RuntimeViewModel
 
 private object Routes {
     const val MAIN = "main"
     const val CONSOLE = "console"
     const val ABOUT = "about"
+    const val ANALYZE = "analyze"
 }
 
 @Composable
-fun ILayerApp(viewModel: RuntimeViewModel = viewModel()) {
+fun ILayerApp(
+    viewModel: RuntimeViewModel = viewModel(),
+    analysisViewModel: AnalysisViewModel = viewModel(),
+) {
     val navController = rememberNavController()
     val info by viewModel.info.collectAsState()
     val logs by viewModel.logs.collectAsState()
@@ -32,8 +37,15 @@ fun ILayerApp(viewModel: RuntimeViewModel = viewModel()) {
                 info = info,
                 onInitialize = viewModel::initializeRuntime,
                 onShutdown = viewModel::shutdownRuntime,
+                onOpenAnalyze = { navController.navigate(Routes.ANALYZE) },
                 onOpenConsole = { navController.navigate(Routes.CONSOLE) },
                 onOpenAbout = { navController.navigate(Routes.ABOUT) },
+            )
+        }
+        composable(Routes.ANALYZE) {
+            AnalyzeScreen(
+                viewModel = analysisViewModel,
+                onBack = { navController.popBackStack() },
             )
         }
         composable(Routes.CONSOLE) {

@@ -12,6 +12,9 @@
 //   nativeGetState():         ()I
 //   nativeGetArchitecture():  ()Ljava/lang/String;
 //   nativeGetLogs():          ()Ljava/lang/String;
+//   nativeAnalyze(int, String):  (ILjava/lang/String;)Ljava/lang/String;
+//   nativeAnalysisProgress(): ()Ljava/lang/String;
+//   nativeCancelAnalysis():   ()V
 //
 // No C++ exception may cross the JNI boundary, so every entry point catches
 // everything and falls back to a safe value.
@@ -21,6 +24,7 @@
 #include <exception>
 #include <string>
 
+#include "analysis/session.h"
 #include "logger.h"
 #include "runtime.h"
 
@@ -127,6 +131,32 @@ Java_com_ilayer_RuntimeBridge_nativeGetArchitecture(JNIEnv* env, jclass /*clazz*
 JNIEXPORT jstring JNICALL
 Java_com_ilayer_RuntimeBridge_nativeGetLogs(JNIEnv* env, jclass /*clazz*/) {
     return stringResult(env, "getRuntimeLogs", [] { return ilayer::getRuntimeLogs(); });
+}
+
+// Takes ownership of `fd` (detached from a ParcelFileDescriptor on the Kotlin
+// side) and blocks until the analysis is done; call from a worker thread.
+// Returns the report as JSON, or null if even building the report failed.
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeAnalyze(JNIEnv* env, jclass /*clazz*/, jint fd, jstring displayName) {
+    std::string name = "file";
+    if (displayName != nullptr) {
+        const char* chars = env->GetStringUTFChars(displayName, nullptr);
+        if (chars != nullptr) {
+            name = chars;
+            env->ReleaseStringUTFChars(displayName, chars);
+        }
+    }
+    return stringResult(env, "analyze", [fd, &name] { return ilayer::analysis::runAnalysis(fd, name); });
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeAnalysisProgress(JNIEnv* env, jclass /*clazz*/) {
+    return stringResult(env, "analysisProgress", [] { return ilayer::analysis::analysisProgress(); });
+}
+
+JNIEXPORT void JNICALL
+Java_com_ilayer_RuntimeBridge_nativeCancelAnalysis(JNIEnv* /*env*/, jclass /*clazz*/) {
+    ilayer::analysis::cancelAnalysis();
 }
 
 }  // extern "C"

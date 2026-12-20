@@ -6,7 +6,7 @@
 - Android SDK with: platform `android-36`, build-tools `36.0.0`,
   NDK `28.2.13676358`, CMake `3.22.1`
 - Gradle 8.14.3 (no wrapper is committed yet, see below)
-- For host-side native tests: CMake >= 3.22, Ninja, a C++20 compiler
+- For host-side native tests: CMake >= 3.22, Ninja, a C++20 compiler and zlib development files (`zlib1g-dev`)
 
 ## Debug APK
 
@@ -59,6 +59,16 @@ Native runtime tests (no Android SDK needed):
 cmake -S . -B build-host -G Ninja
 cmake --build build-host
 ctest --test-dir build-host --output-on-failure
+```
+
+Sanitizer run (what CI does; `ILAYER_FUZZ_SCALE` multiplies the number of fuzzing rounds):
+
+```sh
+cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_FLAGS="-fsanitize=address,undefined" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+cmake --build build-asan && ILAYER_FUZZ_SCALE=5 ctest --test-dir build-asan --output-on-failure
 ```
 
 Optionally build the JNI library for the host (needs a JDK) to smoke-test it

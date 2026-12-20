@@ -17,8 +17,8 @@ android {
         applicationId = "com.ilayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         ndk {
             // Stage 0 targets real ARM64 devices only.
@@ -87,4 +87,6 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit)
+    // Android's org.json is a stub in local unit tests; use the real implementation there.
+    testImplementation(libs.org.json)
 }

@@ -4,7 +4,7 @@
 # and, via the top-level CMakeLists.txt, for host-side builds of the tests.
 cmake_minimum_required(VERSION 3.22.1)
 
-project(ilayer_native VERSION 0.1.0 LANGUAGES CXX)
+project(ilayer_native VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,7 +25,7 @@ endfunction()
 # become their own libraries that ilayer_runtime links against; they are added
 # when they contain real code.
 # ---------------------------------------------------------------------------
-add_library(ilayer_core OBJECT
+add_library(ilayer_core STATIC
     runtime.cpp
     logger.cpp
 )
@@ -35,11 +35,51 @@ set_target_properties(ilayer_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 ilayer_enable_warnings(ilayer_core)
 
 # ---------------------------------------------------------------------------
+# ilayer_analysis: Stage 1 file analysis (IPA / IPSW / DMG / APFS / Mach-O
+# headers). Pure C++ on top of zlib and Apple's LZFSE decoder; no JNI.
+# ---------------------------------------------------------------------------
+if(ANDROID)
+    set(ILAYER_ZLIB z)   # provided by the NDK sysroot
+else()
+    find_package(ZLIB REQUIRED)
+    set(ILAYER_ZLIB ZLIB::ZLIB)
+endif()
+
+add_library(ilayer_lzfse STATIC
+    third_party/lzfse/lzfse_decode.c
+    third_party/lzfse/lzfse_decode_base.c
+    third_party/lzfse/lzfse_fse.c
+    third_party/lzfse/lzvn_decode_base.c
+    third_party/lzfse/lzvn_decode_buffer.c
+)
+set_target_properties(ilayer_lzfse PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_compile_options(ilayer_lzfse PRIVATE -w)   # vendored code: not subject to our warning policy
+
+add_library(ilayer_analysis STATIC
+    analysis/bytes.cpp
+    analysis/zip.cpp
+    analysis/plist.cpp
+    analysis/macho_peek.cpp
+    analysis/dmg.cpp
+    analysis/apfs.cpp
+    analysis/classify.cpp
+    analysis/report.cpp
+    analysis/analyzer.cpp
+    analysis/ipa_analyzer.cpp
+    analysis/ipsw_analyzer.cpp
+    analysis/session.cpp
+)
+target_include_directories(ilayer_analysis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/analysis)
+target_link_libraries(ilayer_analysis PUBLIC ilayer_core ilayer_lzfse ${ILAYER_ZLIB})
+set_target_properties(ilayer_analysis PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ilayer_enable_warnings(ilayer_analysis)
+
+# ---------------------------------------------------------------------------
 # ilayer_runtime: the shared library loaded by System.loadLibrary().
 # ---------------------------------------------------------------------------
 if(ANDROID OR ILAYER_HOST_JNI)
     add_library(ilayer_runtime SHARED jni_bridge.cpp)
-    target_link_libraries(ilayer_runtime PRIVATE ilayer_core)
+    target_link_libraries(ilayer_runtime PRIVATE ilayer_analysis ilayer_core ilayer_lzfse ${ILAYER_ZLIB})
     ilayer_enable_warnings(ilayer_runtime)
 
     if(ANDROID)

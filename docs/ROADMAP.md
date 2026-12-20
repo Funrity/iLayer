@@ -4,8 +4,8 @@ Each stage must produce a verifiable result before the next one starts.
 
 | Stage | Name | Goal |
 |---|---|---|
-| 0 | Project Bootstrap | Android app, C++20 runtime, JNI bridge, CI, docs. **Current stage.** |
-| 1 | IPA Parser | Open an `.ipa` (zip), read `Info.plist`, locate the main executable and resources. |
+| 0 | Project Bootstrap | Android app, C++20 runtime, JNI bridge, CI, docs. **Done.** |
+| 1 | IPA / IPSW analysis | Open an `.ipa` or `.ipsw`: read plists, Mach-O headers, DMG/GPT/APFS; report contents and rank what a later stage could run. **Current stage** (needs verification on a real firmware). |
 | 2 | Mach-O Analysis | Parse Mach-O / fat headers, load commands, segments, symbols and dependencies for ARM64 binaries; report only, no execution. |
 | 3 | Mach-O Loader | Map segments into memory, apply rebases and binds, resolve imports against compatibility stubs. |
 | 4 | Objective-C Runtime | Implement the Objective-C runtime ABI needed by simple apps (classes, selectors, message dispatch). |

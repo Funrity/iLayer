@@ -63,11 +63,35 @@ JNI boundary. Strings are sanitized to valid modified UTF-8 before
 The runtime has no JNI or Android UI dependency, which is why it can be unit
 tested on a development machine (`app/src/test/cpp`).
 
+## Analysis (Stage 1)
+
+`app/src/main/cpp/analysis` is independent of JNI and Android. Data flows through
+a `ByteSource` abstraction (random-access, read-only), so nothing is ever copied
+wholesale:
+
+```
+fd (Kotlin detachFd) -> FdSource -> ZipArchive (zip/zip64)
+   IPA : Info.plist -> main executable (prefix of the deflated entry) -> macho_peek -> classify
+   IPSW: BuildManifest -> rootfs .dmg (stored entry) -> DmgImage (UDIF, lazy chunk cache)
+         -> findPartitions (GPT) -> ApfsVolume -> SystemVersion.plist, LaunchDaemons,
+            /sbin /usr/libexec /Applications ... -> macho_peek -> classify
+```
+
+- `AnalysisReport` is serialized to JSON by `report.cpp` and parsed on the Kotlin side
+  (`AnalysisReport.kt`); `AnalysisContext` carries progress and cancellation, polled by
+  the UI through `RuntimeBridge`.
+- `classify.cpp` maps a binary's linked libraries to the first roadmap stage that could
+  run it (libSystem only = 3, + Objective-C = 4, + Foundation = 5, UIKit = 6, SwiftUI or
+  Swift runtime = beyond), and lists blockers (FairPlay, no arm64 slice, simulator build).
+- All parsers validate every offset and length and never trust sizes from the file;
+  the test suite fuzzes them under ASan/UBSan.
+- The file descriptor is owned by native code once passed in (`runAnalysis` always closes it).
+
 ## Build layout
 
-- `app/src/main/cpp/CMakeLists.txt` is the file Gradle builds. It defines
-  `ilayer_core` (object library, platform independent) and `ilayer_runtime`
-  (shared library = `jni_bridge.cpp` + core).
+- `app/src/main/cpp/CMakeLists.txt` is the file Gradle builds. It defines the static
+  libraries `ilayer_core` (runtime + logger), `ilayer_analysis` and `ilayer_lzfse`
+  (vendored Apple decoder), and `ilayer_runtime` (shared library = `jni_bridge.cpp` + those).
 - The top-level `CMakeLists.txt` is only for host builds and tests.
 
 Future modules (`runtime/loader`, `runtime/linker`, `runtime/objc`,

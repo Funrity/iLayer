@@ -83,14 +83,14 @@ fun AboutScreen(runtimeVersion: String, onBack: () -> Unit) {
                 AboutCard {
                     Fact("App version", appVersion)
                     Fact("Runtime version", runtimeVersion.ifEmpty { "—" })
-                    Fact("Stage", "0 — Project Bootstrap")
+                    Fact("Stage", "1 — IPA / IPSW analysis")
                 }
                 AboutCard {
                     Text("Current limitations", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "This build contains only the app shell, the JNI bridge and a native " +
-                            "runtime with lifecycle and diagnostics. It cannot open, parse or " +
-                            "run any iOS application yet.",
+                        "This build can analyze .ipa and .ipsw files and report what they contain, " +
+                            "but it cannot run any iOS program yet: the Mach-O loader, Objective-C " +
+                            "runtime and UIKit are not implemented.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

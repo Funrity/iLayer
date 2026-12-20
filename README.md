@@ -1,15 +1,36 @@
 # iLayer
 
-**Version 0.1.0 — Stage 0: Project Bootstrap**
+**Version 0.2.0 — Stage 1: IPA / IPSW analysis**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually
 inspired by Wine, but for iOS. It is **not** a conventional iPhone emulator and
 not a virtual machine.
 
-> **Current status:** Stage 0 only builds the foundation (app shell, JNI bridge,
-> native runtime lifecycle and diagnostics). iLayer **cannot open, parse or run
-> any iOS application yet.**
+> **Current status:** iLayer can **analyze** `.ipa` and `.ipsw` files and tell you
+> what is inside and which programs a future stage could run. It **cannot run
+> any iOS program yet** (no Mach-O loader, no Objective-C runtime, no UIKit).
+
+## What Stage 1 does
+
+Open the app, tap **Analyze IPA / IPSW** and pick a file. The file is read in
+place (never copied) by native code:
+
+- **IPA**: reads `Info.plist`, finds the main executable, reads its Mach-O
+  header (architectures, FairPlay encryption, platform, linked libraries) and
+  reports what it would take to run the app.
+- **IPSW**: reads the build manifest, opens the root filesystem disk image
+  (UDIF DMG with zlib / LZFSE / raw chunks, GPT, APFS), identifies the OS, finds
+  `launchd`, launch daemons, system tools and apps, and ranks them by the
+  roadmap stage each one would need (3 = loader only ... 6 = UIKit).
+- Anything it cannot read (encrypted or compressed-in-ZIP root image, HFS+,
+  32-bit devices, FairPlay-protected apps) is reported as a problem with the
+  reason. iLayer never decrypts anything.
+
+The APFS reader was written from Apple's public file system reference and
+tested against synthetic images only. It has not been verified on a real iOS
+root filesystem yet: if it fails on yours, use **Copy report** and share the
+output.
 
 ## Goals
 
@@ -22,8 +43,7 @@ Long term:
 - Basic Foundation and UIKit APIs
 - Android graphics integration
 
-Stage 0 deliberately implements none of these. It provides a reliable,
-verifiable base to build them on.
+Each stage must produce a verifiable result before the next one starts.
 
 ## Architecture
 
@@ -37,12 +57,15 @@ Kotlin / Jetpack Compose UI  ->  RuntimeBridge (JNI)  ->  C++20 runtime (ilayer_
 - **Native runtime** (`app/src/main/cpp`): `runtime.*` (lifecycle, diagnostics)
   and `logger.*` (thread-safe ring-buffer logger that also writes to logcat).
   It has no dependency on JNI or the UI.
+- **Analysis** (`app/src/main/cpp/analysis`): ZIP, plist, Mach-O header, DMG/GPT,
+  read-only APFS, IPA and IPSW analyzers. Pure C++ on top of zlib and Apple's
+  LZFSE decoder (`third_party/lzfse`, BSD license).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 ## Technology stack
 
-Kotlin 2.2.20, Jetpack Compose (Material 3), C++20, Android NDK r28 (28.2.13676358),
+Kotlin 2.2.20, Jetpack Compose (Material 3), C++20, zlib (NDK) and Apple's LZFSE decoder (vendored), Android NDK r28 (28.2.13676358),
 CMake 3.22.1, Gradle 8.14.3 (Kotlin DSL), Android Gradle Plugin 8.13.0,
 compileSdk/targetSdk 36, minSdk 26, ABI `arm64-v8a` only.
 
@@ -76,15 +99,20 @@ The app requires an ARM64 device (primary test target: Google Pixel 7).
 
 ## Current limitations
 
-- No IPA, Mach-O, Objective-C or UIKit functionality.
+- Analysis only: nothing is loaded or executed.
+- The root filesystem image must be *stored* (not deflated) inside the IPSW, and APFS
+  (iOS 10.3+). Compressed-in-ZIP images and HFS+ are reported, not read.
+- decmpfs-compressed files are read only for inline zlib/lzvn/raw data.
+- The APFS reader has not been verified against a real iOS firmware yet.
+- Analysis stops if the app is killed in the background; keep the screen on for large files.
 - `arm64-v8a` only: x86_64 emulators are not supported.
 - No Gradle wrapper is committed yet (see BUILDING.md).
-- Unit tests cover the native runtime and the Kotlin state model; there are no
-  instrumented (on-device) tests yet.
+- Native tests use synthetic fixtures (and run under sanitizers in CI); the Kotlin UI
+  and Gradle build are exercised by CI only. No instrumented (on-device) tests yet.
 
 ## Roadmap
 
-Stage 0 Project Bootstrap · Stage 1 IPA Parser · Stage 2 Mach-O Analysis ·
+Stage 0 Project Bootstrap ✓ · Stage 1 IPA/IPSW analysis (implemented; awaiting verification on a real firmware) · Stage 2 Mach-O Analysis ·
 Stage 3 Mach-O Loader · Stage 4 Objective-C Runtime · Stage 5 Foundation
 Compatibility · Stage 6 Basic UIKit · Stage 7 First Test IPA.
 Details in [docs/ROADMAP.md](docs/ROADMAP.md).

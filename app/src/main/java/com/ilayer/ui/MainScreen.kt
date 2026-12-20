@@ -46,6 +46,7 @@ fun MainScreen(
     info: RuntimeInfo,
     onInitialize: () -> Unit,
     onShutdown: () -> Unit,
+    onOpenAnalyze: () -> Unit,
     onOpenConsole: () -> Unit,
     onOpenAbout: () -> Unit,
 ) {
@@ -74,6 +75,11 @@ fun MainScreen(
                 Header(appVersion)
                 StatusCard(info)
                 RuntimeControls(info, onInitialize, onShutdown)
+                NavigationCard(
+                    title = "Analyze IPA / IPSW",
+                    subtitle = "Choose a firmware or app file and see what is inside",
+                    onClick = onOpenAnalyze,
+                )
                 NavigationCard(
                     title = "Runtime Console",
                     subtitle = "Native diagnostic log",
@@ -109,7 +115,7 @@ private fun Header(appVersion: String) {
             modifier = Modifier.padding(top = 8.dp),
         ) {
             Text(
-                text = "Version $appVersion · Stage 0",
+                text = "Version $appVersion · Stage 1",
                 style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             )

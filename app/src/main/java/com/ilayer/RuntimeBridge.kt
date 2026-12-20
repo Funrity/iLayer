@@ -49,6 +49,19 @@ object RuntimeBridge {
 
     fun logs(): String = guarded("") { nativeGetLogs().orEmpty() }
 
+    /**
+     * Analyzes an IPA/IPSW. Takes ownership of [fd] (a detached, seekable file
+     * descriptor) and blocks until the report is ready, so call it from a
+     * background thread. Returns the report as JSON, or "" if the native
+     * library is unavailable or the call failed.
+     */
+    fun analyze(fd: Int, displayName: String): String = guarded("") { nativeAnalyze(fd, displayName).orEmpty() }
+
+    /** "<fraction 0..1>|<stage>" of the running analysis, "1|Idle" if none. */
+    fun analysisProgress(): String = guarded("1|Idle") { nativeAnalysisProgress().orEmpty() }
+
+    fun cancelAnalysis() = guarded(Unit) { nativeCancelAnalysis() }
+
     private inline fun <T> guarded(fallback: T, block: () -> T): T {
         if (!isLoaded) return fallback
         return try {
@@ -73,4 +86,10 @@ object RuntimeBridge {
     @JvmStatic private external fun nativeGetArchitecture(): String?
 
     @JvmStatic private external fun nativeGetLogs(): String?
+
+    @JvmStatic private external fun nativeAnalyze(fd: Int, displayName: String): String?
+
+    @JvmStatic private external fun nativeAnalysisProgress(): String?
+
+    @JvmStatic private external fun nativeCancelAnalysis()
 }
