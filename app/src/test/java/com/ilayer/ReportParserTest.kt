@@ -38,7 +38,37 @@ class ReportParserTest {
         assertFalse(r.candidates[1].usable)
         assertEquals(listOf("n1"), r.candidates[0].notes)
         assertEquals(listOf("line 1"), r.log)
+        assertEquals(null, r.candidates[0].detail)
         assertEquals(json, r.rawJson)
+    }
+
+    @Test
+    fun parsesMachODetailAndImportStats() {
+        val detailJson = """
+            {"kind":"ipa","candidates":[{"title":"Demo","path":"/x","kind":"app","arch":"arm64e","requiresStage":6,
+              "detail":{"valid":true,"error":"","arch":"arm64e","fileType":"executable","flags":["PIE"],
+                "loadCommandCount":15,"loadCommandBytes":1040,"loadCommands":["LC_SYMTAB"],"uuid":"A0A1","sourceVersion":"1.2.3.0.0",
+                "platform":"iOS","minOs":"12.0","sdk":"12.1","hasEntry":true,"entryOffset":2048,"stackSize":0,
+                "encrypted":false,"hasCodeSignature":true,"codeSignatureSize":1024,"chainedFixups":false,"dyldInfo":true,"textSize":256,
+                "segments":[{"name":"__TEXT","vmAddr":4294967296,"vmSize":16384,"fileOff":0,"fileSize":4096,"prot":"r-x",
+                  "sections":[{"name":"__text","size":256}]}],
+                "dylibs":[{"name":"/usr/lib/libSystem.B.dylib","kind":"load"}],"rpaths":[],
+                "symbolsRead":true,"symbolCount":7,"undefinedCount":6,
+                "imports":[{"library":"/usr/lib/libSystem.B.dylib","count":2,"sample":["_malloc","_dispatch_async"]}],
+                "importedClasses":["NSObject"],"importedClassCount":1,"hasObjc":true,"hasSwift":false,
+                "objcClassCount":2,"objcCategoryCount":0,"objcProtocolCount":0,"objcSelectorCount":3,
+                "objcClassNames":["AppDelegate"],"notes":[]}}],
+             "importStats":[{"name":"_malloc","kind":"function","apps":5}]}
+        """.trimIndent()
+        val r = ReportParser.parse(detailJson)
+        val d = r.candidates[0].detail!!
+        assertTrue(d.valid)
+        assertEquals("arm64e", d.arch)
+        assertEquals(4294967296L, d.segments[0].vmAddr)
+        assertEquals("__text", d.segments[0].sections[0].name)
+        assertEquals(listOf("_malloc", "_dispatch_async"), d.imports[0].sample)
+        assertEquals(1, d.importedClassCount)
+        assertEquals(listOf(ImportStat("_malloc", "function", 5)), r.importStats)
     }
 
     @Test

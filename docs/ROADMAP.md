@@ -5,8 +5,8 @@ Each stage must produce a verifiable result before the next one starts.
 | Stage | Name | Goal |
 |---|---|---|
 | 0 | Project Bootstrap | Android app, C++20 runtime, JNI bridge, CI, docs. **Done.** |
-| 1 | IPA / IPSW analysis | Open an `.ipa` or `.ipsw`: read plists, Mach-O headers, DMG/GPT/APFS; report contents and rank what a later stage could run. **Current stage** (needs verification on a real firmware). |
-| 2 | Mach-O Analysis | Parse Mach-O / fat headers, load commands, segments, symbols and dependencies for ARM64 binaries; report only, no execution. |
+| 1 | IPA / IPSW analysis | Open an `.ipa` or `.ipsw`: read plists, Mach-O headers, DMG/GPT/APFS; report contents and rank what a later stage could run. **Done** (verified on iOS 12.0 16A366: 76 apps found). |
+| 2 | Mach-O Analysis | Parse load commands, segments, sections, symbols, imports (grouped by library), Objective-C / Swift metadata for ARM64 binaries; cross-app import statistics; report only, no execution. **Current stage** (needs verification on a real firmware). |
 | 3 | Mach-O Loader | Map segments into memory, apply rebases and binds, resolve imports against compatibility stubs. |
 | 4 | Objective-C Runtime | Implement the Objective-C runtime ABI needed by simple apps (classes, selectors, message dispatch). |
 | 5 | Foundation Compatibility | Core Foundation / Foundation subset (strings, collections, run loop basics). |

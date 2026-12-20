@@ -251,6 +251,61 @@ void testMachO() {
 
 // ----------------------------------------------------------- DMG + GPT ----
 
+void testMachODetail() {
+    const Bytes img = fx::buildRichMachO();
+    MemorySource src(img);
+    const MachOInfo info = peekMachO(src);
+    CHECK(info.valid && info.preferred());
+    const MachODetail d = analyzeMachO(src, *info.preferred());
+    CHECK(d.valid && d.error.empty());
+    CHECK(d.arch == "arm64e" && d.fileType == "executable");
+    CHECK(std::find(d.flags.begin(), d.flags.end(), "PIE") != d.flags.end());
+    CHECK(d.uuid == "A0A1A2A3-A4A5-A6A7-A8A9-AAABACADAEAF");
+    CHECK(d.sourceVersion == "1234.5.6.0.0");
+    CHECK(d.platform == "iOS" && d.minOs == "12.0" && d.sdk == "12.1");
+    CHECK(d.hasEntry && d.entryOffset == 0x800 && d.stackSize == 0x100000);
+    CHECK(d.hasCodeSignature && d.codeSignatureSize == 0x400 && d.dyldInfo && !d.chainedFixups && !d.encrypted);
+    CHECK(d.segments.size() == 2 && d.segments[0].name == "__TEXT" && d.segments[0].prot == "r-x" && d.segments[0].sections.size() == 3);
+    CHECK(d.segments[1].name == "__DATA" && d.segments[1].prot == "rw-");
+    CHECK(d.textSize == 0x100);
+    CHECK(d.dylibs.size() == 4 && contains(d.dylibs[3].name, "UIKit"));
+    CHECK(d.rpaths.size() == 1 && d.rpaths[0] == "@executable_path/Frameworks");
+    CHECK(d.symbolsRead && d.symbolCount == 7 && d.undefinedCount == 6);
+    // Imports grouped by library; libSystem has 2 functions, Foundation 2 (NSLog + a class), UIKit 1 (class).
+    bool sys = false, fnd = false;
+    for (const auto& g : d.imports) {
+        if (contains(g.library, "libSystem")) sys = g.count == 2 && g.sample.size() == 2;
+        if (contains(g.library, "Foundation")) fnd = g.count == 2;
+    }
+    CHECK(sys && fnd);
+    CHECK(d.importedClassCount == 2 && d.importedClasses.size() == 2);
+    CHECK(d.allImportedClasses == (std::vector<std::string>{"NSObject", "UIView"}));
+    CHECK(d.allImportedFunctions.size() == 4);
+    CHECK(d.hasObjc && !d.hasSwift && d.objcClassCount == 2 && d.objcSelectorCount == 3);
+    CHECK(d.objcClassNames == (std::vector<std::string>{"AppDelegate", "ViewController"}));
+    CHECK(std::find(d.loadCommands.begin(), d.loadCommands.end(), "LC_SYMTAB") != d.loadCommands.end());
+
+    // 32-bit slices are reported, not guessed.
+    fx::MachOSpec armv7;
+    armv7.cpuType = 12;
+    // (peek rejects nothing here; analyzeMachO says 64-bit only)
+    {
+        Bytes a32 = fx::buildMachO(armv7);
+        a32[0] = 0xCE;  // MH_MAGIC, 32-bit
+        MemorySource s32(a32);
+        const MachOInfo i32 = peekMachO(s32);
+        CHECK(i32.valid && !analyzeMachO(s32, i32.slices[0]).valid);
+    }
+    // Truncated / damaged images never crash and say what went wrong.
+    for (size_t cut : {size_t(40), size_t(200), size_t(0x1000), size_t(0x1100), size_t(0x1130)}) {
+        Bytes t(img.begin(), img.begin() + static_cast<std::ptrdiff_t>(std::min(cut, img.size())));
+        MemorySource ts(t);
+        const MachOInfo ti = peekMachO(ts);
+        if (ti.valid) (void)analyzeMachO(ts, *ti.preferred());
+    }
+    CHECK(true);
+}
+
 void testDmgAndGpt() {
     Bytes partition = randomBytes(1400 * 512, 5);
     std::fill(partition.begin() + 300 * 512, partition.begin() + 1300 * 512, 0);  // long zero run -> empty chunks
@@ -502,8 +557,8 @@ AnalysisReport analyze(const Bytes& file, const std::string& name, AnalysisConte
     return analyzeFile(mem(file), name, ctxIn ? *ctxIn : local);
 }
 
-Bytes makeIpa(const fx::MachOSpec& exeSpec, bool fat = false, const std::string& extraInfo = "") {
-    Bytes exe = fx::buildMachO(exeSpec);
+Bytes makeIpa(const fx::MachOSpec& exeSpec, bool fat = false, const std::string& extraInfo = "", bool rich = false) {
+    Bytes exe = rich ? fx::buildRichMachO() : fx::buildMachO(exeSpec);
     if (fat) {
         fx::MachOSpec v7 = spec({kSys});
         v7.cpuType = 12;
@@ -578,6 +633,18 @@ void testIpaAnalysis() {
     }
 }
 
+void testIpaDetail() {
+    const AnalysisReport r = analyze(makeIpa(spec({kSys}), false, "", true), "rich.ipa");
+    CHECK(r.candidates.size() == 1 && r.candidates[0].detail);
+    if (r.candidates.size() != 1 || !r.candidates[0].detail) return;
+    const MachODetail& d = *r.candidates[0].detail;
+    CHECK(d.valid && d.symbolsRead && d.undefinedCount == 6 && d.importedClassCount == 2 && d.objcClassCount == 2);
+    const std::string json = r.toJson();
+    CHECK(contains(json, "\"detail\":{") && contains(json, "\"importedClasses\":[\"NSObject\",\"UIView\"]"));
+    CHECK(contains(json, "\"objcClassNames\":[\"AppDelegate\",\"ViewController\"]") && contains(json, "\"importStats\":["));
+    if (const char* dir = std::getenv("ILAYER_TEST_OUT")) std::ofstream(std::string(dir) + "/ipa_detail_report.json") << json;
+}
+
 void testIpswAnalysis() {
     {
         const AnalysisReport r = analyze(makeIpsw(), "firmware.ipsw");
@@ -592,6 +659,7 @@ void testIpswAnalysis() {
         CHECK(!findCandidate(r, "/System/Library/PrivateFrameworks/X.framework/xd"));
         for (const auto& c : r.candidates) CHECK(c.kind == "app");
         const Candidate* demo = findCandidate(r, "/Applications/Demo.app/Demo");
+        CHECK(demo && demo->detail && demo->detail->valid && demo->detail->symbolsRead == false);
         CHECK(demo && demo->kind == "app" && demo->requiresStage == 6 && demo->title == "Demo App" && demo->subtitle == "com.test.demo");
 
         // Ranking: unblocked first, ascending stage, blocked last.
@@ -705,6 +773,31 @@ void testFuzz() {
     }
     CHECK(analyzed == 300 * scale);
 
+    // Deep Mach-O analysis on damaged images (aimed at the header, symbol table and strings).
+    const Bytes rich = fx::buildRichMachO();
+    int deep = 0;
+    for (int round = 0; round < 3000 * scale; ++round) {
+        Bytes m = rich;
+        const int flips = 1 + static_cast<int>(r.next() % 10);
+        for (int i = 0; i < flips; ++i) {
+            const size_t pos = (r.next() % 2) ? r.next() % 0x500 : r.next() % m.size();
+            m[pos] = static_cast<uint8_t>(r.next());
+        }
+        if (r.next() % 6 == 0) m.resize(m.size() - r.next() % (m.size() / 2));
+        MemorySource ms(m);
+        const MachOInfo mi = peekMachO(ms);
+        if (mi.valid) {
+            const MachODetail dd = analyzeMachO(ms, *mi.preferred());
+            AnalysisReport rep;
+            Candidate c;
+            c.detail = std::make_shared<MachODetail>(dd);
+            rep.candidates.push_back(c);
+            (void)rep.toJson();
+            ++deep;
+        }
+    }
+    CHECK(deep > 0);
+
     // Mutations at the logical level of the APFS image (metadata blocks) and DMG.
     TestVolume tv;
     const Bytes apfs = tv.img.build();
@@ -740,9 +833,11 @@ int main() {
     testZip();
     testPlist();
     testMachO();
+    testMachODetail();
     testDmgAndGpt();
     testApfs();
     testIpaAnalysis();
+    testIpaDetail();
     testIpswAnalysis();
     testSession();
     testFuzz();

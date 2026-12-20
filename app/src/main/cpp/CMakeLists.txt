@@ -4,7 +4,7 @@
 # and, via the top-level CMakeLists.txt, for host-side builds of the tests.
 cmake_minimum_required(VERSION 3.22.1)
 
-project(ilayer_native VERSION 0.2.1 LANGUAGES C CXX)
+project(ilayer_native VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -60,6 +60,7 @@ add_library(ilayer_analysis STATIC
     analysis/zip.cpp
     analysis/plist.cpp
     analysis/macho_peek.cpp
+    analysis/macho_detail.cpp
     analysis/dmg.cpp
     analysis/apfs.cpp
     analysis/classify.cpp

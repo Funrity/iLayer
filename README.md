@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.2.1 — Stage 1: IPA / IPSW analysis**
+**Version 0.3.0 — Stage 2: Mach-O analysis**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually
@@ -27,10 +27,18 @@ place (never copied) by native code:
   32-bit devices, FairPlay-protected apps) is reported as a problem with the
   reason. iLayer never decrypts anything.
 
-The APFS reader was written from Apple's public file system reference and
-tested against synthetic images only. It has not been verified on a real iOS
-root filesystem yet: if it fails on yours, use **Copy report** and share the
-output.
+The APFS reader was written from Apple's public file system reference and was
+verified on an iOS 12.0 (16A366) root filesystem (76 apps found). Other
+firmwares may differ: if one fails, use **Copy report** and share the output.
+
+## What Stage 2 adds
+
+Tap an app in the report to see what its main binary is made of (nothing is
+executed): segments and sections, linked libraries, imported functions grouped
+by the library that provides them, Objective-C classes it uses and defines,
+Swift / Objective-C metadata, code signature and fixup format. For a firmware
+the report also lists the **functions and classes imported by the most apps**:
+the first things the loader and the runtime have to provide.
 
 ## Goals
 

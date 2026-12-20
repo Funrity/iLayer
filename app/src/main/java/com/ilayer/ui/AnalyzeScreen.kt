@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -49,6 +53,8 @@ import com.ilayer.AnalysisUiState
 import com.ilayer.AnalysisViewModel
 import com.ilayer.Candidate
 import com.ilayer.Finding
+import com.ilayer.ImportStat
+import com.ilayer.MachODetail
 import com.ilayer.Severity
 import com.ilayer.ui.theme.MonospaceStyle
 import com.ilayer.ui.theme.StatusBusy
@@ -136,7 +142,7 @@ private fun PickerCard(onPick: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                "Stage 1 analyzes only: nothing is launched yet. Large firmware files can take a few minutes.",
+                "Stages 1-2 only analyze: nothing is launched yet. Large firmware files can take a few minutes.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Button(onClick = onPick, modifier = Modifier.fillMaxWidth().height(52.dp)) {
@@ -236,6 +242,19 @@ private fun ReportView(
             items(report.candidates) { CandidateCard(it) }
         }
 
+        if (report.importStats.isNotEmpty()) {
+            item {
+                SectionTitle("Most needed by these apps")
+                Text(
+                    "Functions and Objective-C classes imported by the most programs: this is what the loader " +
+                        "and the runtime have to provide first.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            item { ImportStatsCard(report.importStats, report.candidates.size) }
+        }
+
         if (report.facts.isNotEmpty()) {
             item { SectionTitle("Details") }
             item {
@@ -292,10 +311,11 @@ private fun FindingCard(finding: Finding) {
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun CandidateCard(c: Candidate) {
+    var expanded by remember { mutableStateOf(false) }
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().clickable(enabled = c.detail != null) { expanded = !expanded },
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(c.title, style = MaterialTheme.typography.titleMedium)
@@ -316,6 +336,108 @@ private fun CandidateCard(c: Candidate) {
             }
             c.blockers.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = StatusError) }
             c.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            val detail = c.detail
+            if (detail != null) {
+                Text(
+                    if (expanded) "Hide Mach-O details" else "Tap for Mach-O details",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                if (expanded) DetailView(detail)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailLabel(text: String) {
+    Text(text, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
+}
+
+@Composable
+private fun DetailLine(text: String) {
+    Text(text, style = MonospaceStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+private fun hex(v: Long): String = "0x" + java.lang.Long.toHexString(v)
+
+private fun humanBytes(v: Long): String = when {
+    v >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MiB", v / 1048576.0)
+    v >= 1L shl 10 -> String.format(java.util.Locale.US, "%.1f KiB", v / 1024.0)
+    else -> "$v B"
+}
+
+@Composable
+private fun DetailView(d: MachODetail) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (!d.valid) {
+            Text(d.error.ifEmpty { "The binary could not be analyzed." }, style = MaterialTheme.typography.bodySmall, color = StatusError)
+            return@Column
+        }
+        DetailLabel("Image")
+        DetailLine("${d.arch} ${d.fileType}" + if (d.flags.isNotEmpty()) " [${d.flags.joinToString(" ")}]" else "")
+        if (d.platform.isNotEmpty()) DetailLine("${d.platform}, min ${d.minOs}, SDK ${d.sdk}")
+        if (d.uuid.isNotEmpty()) DetailLine("UUID ${d.uuid}")
+        if (d.sourceVersion.isNotEmpty()) DetailLine("source version ${d.sourceVersion}")
+        if (d.hasEntry) DetailLine("entry point offset ${hex(d.entryOffset)}")
+        DetailLine("code ${humanBytes(d.textSize)}, ${d.loadCommandCount} load commands")
+        DetailLine(
+            (if (d.hasCodeSignature) "signed" else "unsigned") +
+                ", " + (if (d.chainedFixups) "chained fixups" else if (d.dyldInfo) "classic dyld info" else "no dyld info") +
+                if (d.encrypted) ", ENCRYPTED" else "",
+        )
+
+        DetailLabel("Segments")
+        d.segments.forEach { g ->
+            DetailLine("${g.name.padEnd(12)} ${g.prot} ${hex(g.vmAddr)} +${humanBytes(g.vmSize)}")
+            if (g.sections.isNotEmpty()) {
+                DetailLine("   " + g.sections.joinToString(", ") { it.name })
+            }
+        }
+
+        DetailLabel("Linked libraries (${d.dylibs.size})")
+        d.dylibs.forEach { DetailLine((if (it.kind == "load") "" else "[${it.kind}] ") + it.name) }
+        d.rpaths.forEach { DetailLine("rpath $it") }
+
+        DetailLabel("Imports")
+        if (!d.symbolsRead) {
+            DetailLine("no symbol table was read")
+        } else {
+            DetailLine("${d.undefinedCount} imported of ${d.symbolCount} symbols")
+            d.imports.forEach { g ->
+                DetailLine("${g.count} from ${g.library.substringAfterLast('/')}")
+                if (g.sample.isNotEmpty()) DetailLine("   " + g.sample.take(12).joinToString(" "))
+            }
+        }
+        if (d.importedClassCount > 0) {
+            DetailLabel("Objective-C classes used (${d.importedClassCount})")
+            DetailLine(d.importedClasses.joinToString(" ") + if (d.importedClassCount > d.importedClasses.size) " ..." else "")
+        }
+        if (d.hasObjc || d.hasSwift) {
+            DetailLabel("Language runtime")
+            DetailLine(
+                (if (d.hasObjc) "Objective-C: ${d.objcClassCount} classes, ${d.objcCategoryCount} categories, " +
+                    "${d.objcProtocolCount} protocols, ${d.objcSelectorCount} selector names" else "") +
+                    if (d.hasSwift) (if (d.hasObjc) "\n" else "") + "Swift metadata present" else "",
+            )
+            if (d.objcClassNames.isNotEmpty()) DetailLine("classes: " + d.objcClassNames.take(20).joinToString(" "))
+        }
+        d.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = StatusBusy) }
+    }
+}
+
+@Composable
+private fun ImportStatsCard(stats: List<ImportStat>, programs: Int) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            DetailLabel("Functions (used by N of $programs programs)")
+            stats.filter { it.kind == "function" }.take(40).forEach { DetailLine("${it.apps.toString().padStart(4)}  ${it.name}") }
+            DetailLabel("Objective-C classes")
+            stats.filter { it.kind == "class" }.take(40).forEach { DetailLine("${it.apps.toString().padStart(4)}  ${it.name}") }
         }
     }
 }

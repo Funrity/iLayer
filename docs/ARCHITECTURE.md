@@ -63,7 +63,15 @@ JNI boundary. Strings are sanitized to valid modified UTF-8 before
 The runtime has no JNI or Android UI dependency, which is why it can be unit
 tested on a development machine (`app/src/test/cpp`).
 
-## Analysis (Stage 1)
+## Analysis (Stages 1-2)
+
+Stage 2 adds `macho_detail.{h,cpp}`: `analyzeMachO(source, slice)` reads load commands,
+segments / sections, `LC_SYMTAB` undefined symbols (grouped by library ordinal),
+Objective-C sections (`__objc_classlist`, `__objc_classname`, `__objc_methname`)
+and Swift sections. The result hangs off `Candidate::detail` and is serialized
+under `candidates[].detail`; the IPSW scan also aggregates `importStats`.
+Exports tries, bind opcodes and chained-fixup tables are not decoded yet.
+
 
 `app/src/main/cpp/analysis` is independent of JNI and Android. Data flows through
 a `ByteSource` abstraction (random-access, read-only), so nothing is ever copied

@@ -146,6 +146,93 @@ inline Bytes buildMachO(const MachOSpec& s) {
     return out;
 }
 
+// A Mach-O with segments, sections, a symbol table (imports from four libraries,
+// two ObjC class imports), ObjC metadata sections, UUID, rpath and signature.
+inline Bytes buildRichMachO() {
+    const std::vector<std::string> libs = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libobjc.A.dylib",
+                                           "/System/Library/Frameworks/Foundation.framework/Foundation",
+                                           "/System/Library/Frameworks/UIKit.framework/UIKit"};
+    struct Sym { std::string name; uint8_t type; uint8_t sect; uint16_t ord; };
+    const std::vector<Sym> syms = {{"_main", 0x0F, 1, 0},          {"_malloc", 0x01, 0, 1},
+                                   {"_dispatch_async", 0x01, 0, 1}, {"_objc_msgSend", 0x01, 0, 2},
+                                   {"_NSLog", 0x01, 0, 3},          {"_OBJC_CLASS_$_NSObject", 0x01, 0, 3},
+                                   {"_OBJC_CLASS_$_UIView", 0x01, 0, 4}};
+    const Bytes classNames = toBytes(std::string("AppDelegate\0ViewController\0", sizeof("AppDelegate\0ViewController\0") - 1));
+    const Bytes methNames = toBytes(std::string("init\0dealloc\0viewDidLoad\0", sizeof("init\0dealloc\0viewDidLoad\0") - 1));
+    Bytes strtab = {0};
+    std::vector<uint32_t> strx;
+    for (const auto& y : syms) { strx.push_back(static_cast<uint32_t>(strtab.size())); append(strtab, y.name); strtab.push_back(0); }
+
+    const uint32_t kText = 0x800, kClassName = 0x900, kMethName = 0xA00, kClassList = 0x1000, kSym = 0x1100;
+    const uint32_t kStr = kSym + static_cast<uint32_t>(syms.size()) * 16;
+
+    auto section = [&](Bytes& c, const char* name, const char* seg, uint64_t addr, uint64_t size, uint32_t off) {
+        Bytes nm(16, 0), sg(16, 0);
+        std::copy(name, name + std::strlen(name), nm.begin());
+        std::copy(seg, seg + std::strlen(seg), sg.begin());
+        append(c, nm); append(c, sg);
+        p64(c, addr); p64(c, size); p32(c, off); p32(c, 0); p32(c, 0); p32(c, 0); p32(c, 0); p32(c, 0); p32(c, 0); p32(c, 0);
+    };
+    auto segment = [&](Bytes& c, const char* name, uint64_t vmaddr, uint64_t vmsize, uint64_t foff, uint64_t fsize, uint32_t prot, uint32_t nsects) {
+        Bytes nm(16, 0);
+        std::copy(name, name + std::strlen(name), nm.begin());
+        p32(c, 0x19); p32(c, 72 + 80 * nsects); append(c, nm);
+        p64(c, vmaddr); p64(c, vmsize); p64(c, foff); p64(c, fsize); p32(c, prot); p32(c, prot); p32(c, nsects); p32(c, 0);
+    };
+
+    Bytes cmds;
+    uint32_t n = 0;
+    segment(cmds, "__TEXT", 0x100000000ull, 0x4000, 0, 0x1000, 5, 3);
+    section(cmds, "__text", "__TEXT", 0x100000800ull, 0x100, kText);
+    section(cmds, "__objc_classname", "__TEXT", 0x100000900ull, classNames.size(), kClassName);
+    section(cmds, "__objc_methname", "__TEXT", 0x100000A00ull, methNames.size(), kMethName);
+    ++n;
+    segment(cmds, "__DATA", 0x100004000ull, 0x4000, 0x1000, 0x1000, 3, 1);
+    section(cmds, "__objc_classlist", "__DATA", 0x100004000ull, 16, kClassList);
+    ++n;
+    p32(cmds, 0x80000028); p32(cmds, 24); p64(cmds, 0x800); p64(cmds, 0x100000); ++n;
+    p32(cmds, 0x1B); p32(cmds, 24); for (int i = 0; i < 16; ++i) cmds.push_back(static_cast<uint8_t>(0xA0 + i)); ++n;
+    p32(cmds, 0x32); p32(cmds, 24); p32(cmds, 2); p32(cmds, 12u << 16); p32(cmds, (12u << 16) | (1u << 8)); p32(cmds, 0); ++n;
+    p32(cmds, 0x2A); p32(cmds, 16); p64(cmds, (static_cast<uint64_t>(1234) << 40) | (5ull << 30) | (6ull << 20)); ++n;
+    p32(cmds, 0x2); p32(cmds, 24); p32(cmds, kSym); p32(cmds, static_cast<uint32_t>(syms.size())); p32(cmds, kStr); p32(cmds, static_cast<uint32_t>(strtab.size())); ++n;
+    p32(cmds, 0xB); p32(cmds, 80);
+    for (uint32_t v : {0u, 0u, 0u, 1u, 1u, 6u}) p32(cmds, v);  // ilocal nlocal iextdef nextdef iundef nundef
+    for (int i = 0; i < 12; ++i) p32(cmds, 0);
+    ++n;
+    p32(cmds, 0x80000022); p32(cmds, 48); for (int i = 0; i < 10; ++i) p32(cmds, 0); ++n;
+    for (const auto& d : libs) {
+        const size_t len = (24 + d.size() + 1 + 7) & ~static_cast<size_t>(7);
+        p32(cmds, 0xC); p32(cmds, static_cast<uint32_t>(len)); p32(cmds, 24); p32(cmds, 0); p32(cmds, 0x10000); p32(cmds, 0x10000);
+        append(cmds, d);
+        cmds.resize(cmds.size() + (len - 24 - d.size()), 0);
+        ++n;
+    }
+    {
+        const std::string rp = "@executable_path/Frameworks";
+        const size_t len = (12 + rp.size() + 1 + 7) & ~static_cast<size_t>(7);
+        p32(cmds, 0x8000001C); p32(cmds, static_cast<uint32_t>(len)); p32(cmds, 12);
+        append(cmds, rp);
+        cmds.resize(cmds.size() + (len - 12 - rp.size()), 0);
+        ++n;
+    }
+    p32(cmds, 0x1D); p32(cmds, 16); p32(cmds, 0x3000); p32(cmds, 0x400); ++n;
+
+    Bytes out;
+    p32(out, 0xFEEDFACF); p32(out, 0x0100000C); p32(out, 2); p32(out, 2);
+    p32(out, n); p32(out, static_cast<uint32_t>(cmds.size())); p32(out, 0x200085); p32(out, 0);
+    append(out, cmds);
+    out.resize(kStr + strtab.size() + 16, 0);
+    std::copy(classNames.begin(), classNames.end(), out.begin() + kClassName);
+    std::copy(methNames.begin(), methNames.end(), out.begin() + kMethName);
+    Bytes nl;
+    for (size_t i = 0; i < syms.size(); ++i) {
+        p32(nl, strx[i]); nl.push_back(syms[i].type); nl.push_back(syms[i].sect); p16(nl, static_cast<uint16_t>(syms[i].ord << 8)); p64(nl, 0);
+    }
+    std::copy(nl.begin(), nl.end(), out.begin() + kSym);
+    std::copy(strtab.begin(), strtab.end(), out.begin() + kStr);
+    return out;
+}
+
 struct FatSlice {
     uint32_t cpuType, cpuSubType;
     Bytes data;

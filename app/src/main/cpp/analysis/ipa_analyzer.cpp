@@ -140,7 +140,13 @@ void analyzeIpa(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx) 
 
     ctx.setStage("Inspecting the main executable", 0.5);
     if (ctx.cancelled()) return;
-    auto exeSource = zip.prefixSource(*exe, kMachOPrefixBytes, &error);
+    constexpr uint64_t kFullReadLimit = 256ull << 20;  // read the whole binary for the Stage 2 analysis
+    SourcePtr exeSource;
+    if (exe->uncompressedSize <= kFullReadLimit) {
+        std::vector<uint8_t> whole;
+        if (zip.readAll(*exe, whole, kFullReadLimit, &error)) exeSource = std::make_shared<MemorySource>(std::move(whole));
+    }
+    if (!exeSource) exeSource = zip.prefixSource(*exe, kMachOPrefixBytes, &error);
     if (!exeSource) {
         r.block("Cannot read the main executable: " + error);
         return;
@@ -187,6 +193,13 @@ void analyzeIpa(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx) 
             libs += (libs.empty() ? "" : ", ") + (slash == std::string::npos ? d : d.substr(slash + 1));
         }
         if (!libs.empty()) r.fact("Linked libraries", std::to_string(s->dylibs.size()) + ": " + libs);
+    }
+
+    if (const MachOSlice* s = mach.preferred()) {
+        auto det = std::make_shared<MachODetail>(analyzeMachO(*exeSource, *s));
+        det->allImportedFunctions.clear();
+        det->allImportedClasses.clear();
+        cand.detail = std::move(det);
     }
 
     for (const auto& b : cls.blockers) r.block(b);

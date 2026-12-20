@@ -75,14 +75,15 @@ struct Scanner {
     ApfsVolume& vol;
     AnalysisReport& report;
     AnalysisContext& ctx;
-    std::set<std::string> seenPaths;
-    std::map<std::string, std::string> daemonLabels;  // executable path -> launchd label
+    std::set<std::string> seenPaths{};
+    std::map<std::string, std::string> daemonLabels{};  // executable path -> launchd label
     size_t scanned = 0;
     size_t machoCount = 0;
     size_t unreadable = 0;
     // Why files were not reported (diagnostics for "found too few programs").
-    std::map<std::string, size_t> rejected;
-    std::vector<std::string> rejectSamples;
+    std::map<std::string, size_t> rejected{};
+    std::vector<std::string> rejectSamples{};
+    std::map<std::string, int> funcUse{}, classUse{};  // import -> number of programs using it
     void reject(const std::string& reason, const std::string& path, const std::string& detail = "") {
         ++rejected[reason];
         if (rejectSamples.size() < 30) rejectSamples.push_back(path + ": " + reason + (detail.empty() ? "" : " (" + detail + ")"));
@@ -148,6 +149,16 @@ struct Scanner {
         c.blockers = cls.blockers;
         c.notes = cls.notes;
         c.dylibCount = cls.dylibCount;
+        {
+            auto det = std::make_shared<MachODetail>(analyzeMachO(*file, *slice));
+            for (const auto& f : det->allImportedFunctions) ++funcUse[f];
+            for (const auto& k : det->allImportedClasses) ++classUse[k];
+            det->allImportedFunctions.clear();
+            det->allImportedFunctions.shrink_to_fit();
+            det->allImportedClasses.clear();
+            det->allImportedClasses.shrink_to_fit();
+            c.detail = std::move(det);
+        }
         auto label = daemonLabels.find(fullPath);
         if (label != daemonLabels.end() && c.subtitle.empty()) c.subtitle = "launchd: " + label->second;
         if (fullPath == "/sbin/launchd") {
@@ -432,7 +443,7 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
     }
 
     // ------------------------------------------------------------ executables --
-    Scanner scan{*vol, r, ctx, {}, {}, 0, 0, 0, {}, {}};
+    Scanner scan{*vol, r, ctx};
     ctx.setStage("Scanning applications", 0.5);
     scan.scanAppsIn("/Applications");
     scan.scanAppsIn("/System/Library/CoreServices");
@@ -453,6 +464,19 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
     if (vol->readErrors() > 0) r.warn(std::to_string(vol->readErrors()) + " filesystem blocks could not be read.");
     if (scan.machoCount == 0 && !ctx.cancelled()) {
         r.block("No Mach-O executables were found. If the filesystem opened correctly the files may be encrypted or compressed in an unsupported way.");
+    }
+
+    // Cross-app statistics: what a loader / runtime would need to provide first.
+    {
+        auto top = [&](const std::map<std::string, int>& m, const char* kind, size_t n) {
+            std::vector<std::pair<std::string, int>> v(m.begin(), m.end());
+            std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            for (size_t i = 0; i < v.size() && i < n; ++i) r.importStats.push_back({v[i].first, kind, v[i].second});
+        };
+        top(scan.funcUse, "function", 60);
+        top(scan.classUse, "class", 60);
+        r.fact("Distinct imported functions", std::to_string(scan.funcUse.size()));
+        r.fact("Distinct imported ObjC classes", std::to_string(scan.classUse.size()));
     }
 
     // Rank: usable first, then by the stage that would be needed.

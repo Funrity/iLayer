@@ -2,9 +2,12 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "macho_detail.h"
 
 namespace ilayer::analysis {
 
@@ -34,6 +37,14 @@ struct Candidate {
     int dylibCount = 0;
     std::vector<std::string> blockers;     // hard problems (encrypted, wrong CPU, ...)
     std::vector<std::string> notes;
+    std::shared_ptr<const MachODetail> detail;  // Stage 2: deep Mach-O analysis (may be null)
+};
+
+// How many analyzed programs import a given function / Objective-C class.
+struct ImportStat {
+    std::string name;
+    std::string kind;  // "function" or "class"
+    int apps = 0;
 };
 
 struct AnalysisReport {
@@ -44,6 +55,7 @@ struct AnalysisReport {
     std::vector<Fact> facts;
     std::vector<Finding> findings;
     std::vector<Candidate> candidates;
+    std::vector<ImportStat> importStats;  // most needed imports across all candidates (Stage 2)
     std::vector<std::string> log;
 
     void info(std::string text) { findings.push_back({Severity::Info, std::move(text)}); }

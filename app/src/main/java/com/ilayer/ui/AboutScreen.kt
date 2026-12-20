@@ -83,7 +83,7 @@ fun AboutScreen(runtimeVersion: String, onBack: () -> Unit) {
                 AboutCard {
                     Fact("App version", appVersion)
                     Fact("Runtime version", runtimeVersion.ifEmpty { "—" })
-                    Fact("Stage", "1 — IPA / IPSW analysis")
+                    Fact("Stage", "2 — Mach-O analysis")
                 }
                 AboutCard {
                     Text("Current limitations", style = MaterialTheme.typography.titleMedium)
