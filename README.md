@@ -21,7 +21,7 @@ place (never copied) by native code:
   reports what it would take to run the app.
 - **IPSW**: reads the build manifest, opens the root filesystem disk image
   (UDIF DMG with zlib / LZFSE / raw chunks, GPT, APFS), identifies the OS, finds
-  `launchd`, launch daemons, system tools and apps, and ranks them by the
+  the apps (`.app` bundles) and ranks them by the
   roadmap stage each one would need (3 = loader only ... 6 = UIKit).
 - Anything it cannot read (encrypted or compressed-in-ZIP root image, HFS+,
   32-bit devices, FairPlay-protected apps) is reported as a problem with the

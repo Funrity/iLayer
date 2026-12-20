@@ -585,26 +585,17 @@ void testIpswAnalysis() {
         CHECK(r.title == "iOS 12.1 (16B92)");
         CHECK(!hasFinding(r, Severity::Blocker, ""));
 
-        const Candidate* launchd = findCandidate(r, "/sbin/launchd");
-        CHECK(launchd && launchd->requiresStage == 7 && contains(launchd->title, "launchd"));
-        const Candidate* simpled = findCandidate(r, "/usr/libexec/simpled");
-        CHECK(simpled && simpled->requiresStage == 3 && simpled->arch == "arm64" && contains(simpled->subtitle, "com.test.simpled"));
-        const Candidate* objcd = findCandidate(r, "/usr/libexec/objcd");
-        CHECK(objcd && objcd->requiresStage == 4);
-        const Candidate* fd = findCandidate(r, "/usr/libexec/foundationd");
-        CHECK(fd && fd->requiresStage == 5);
-        const Candidate* enc = findCandidate(r, "/usr/libexec/encrypted");
-        CHECK(enc && !enc->blockers.empty() && contains(enc->blockers[0], "FairPlay"));
-        const Candidate* v7 = findCandidate(r, "/usr/libexec/armv7d");
-        CHECK(v7 && !v7->blockers.empty());
-        CHECK(!findCandidate(r, "/usr/libexec/notmacho"));
-        const Candidate* xd = findCandidate(r, "/System/Library/PrivateFrameworks/X.framework/xd");
-        CHECK(xd && xd->kind == "daemon" && contains(xd->subtitle, "com.test.xd"));
+        // Only apps are offered: system tools and daemons are not reported.
+        CHECK(!findCandidate(r, "/sbin/launchd"));
+        CHECK(!findCandidate(r, "/usr/libexec/simpled"));
+        CHECK(!findCandidate(r, "/usr/libexec/foundationd"));
+        CHECK(!findCandidate(r, "/System/Library/PrivateFrameworks/X.framework/xd"));
+        for (const auto& c : r.candidates) CHECK(c.kind == "app");
         const Candidate* demo = findCandidate(r, "/Applications/Demo.app/Demo");
         CHECK(demo && demo->kind == "app" && demo->requiresStage == 6 && demo->title == "Demo App" && demo->subtitle == "com.test.demo");
 
         // Ranking: unblocked first, ascending stage, blocked last.
-        CHECK(!r.candidates.empty() && r.candidates.front().blockers.empty() && r.candidates.front().requiresStage == 3);
+        CHECK(!r.candidates.empty() && r.candidates.front().blockers.empty());
         bool seenBlocked = false, order = true;
         int lastStage = 0;
         for (const auto& c : r.candidates) {

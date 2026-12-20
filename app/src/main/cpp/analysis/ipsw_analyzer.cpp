@@ -433,30 +433,10 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
 
     // ------------------------------------------------------------ executables --
     Scanner scan{*vol, r, ctx, {}, {}, 0, 0, 0, {}, {}};
-    ctx.setStage("Reading launch daemons", 0.3);
-    scan.scanLaunchDaemons();
-
-    const char* const dirs[] = {"/sbin", "/bin", "/usr/bin", "/usr/sbin", "/usr/libexec"};
-    double progress = 0.4;
-    for (const char* d : dirs) {
-        ctx.setStage(std::string("Scanning ") + d, progress);
-        scan.scanDirectory(d, "tool");
-        progress += 0.1;
-    }
-    ctx.setStage("Scanning applications", 0.9);
+    ctx.setStage("Scanning applications", 0.5);
     scan.scanAppsIn("/Applications");
     scan.scanAppsIn("/System/Library/CoreServices");
 
-    // launchd is the binary the user cares about most: make sure it is reported.
-    if (!scan.seenPaths.count("/sbin/launchd")) {
-        if (const auto id = vol->resolve("/sbin/launchd")) scan.inspectExecutable(*id, "/sbin/launchd", "daemon", "launchd", "");
-    }
-
-    // Probes of well-known files: shows exactly how the filesystem reader sees them.
-    for (const char* probe : {"/sbin/launchd", "/usr/sbin/fairplayd.H2", "/usr/libexec/lsd"}) {
-        if (const auto id = vol->resolve(probe)) r.log.push_back(std::string("probe ") + probe + " -> " + vol->debugDescribe(*id));
-        else r.log.push_back(std::string("probe ") + probe + " -> not found by path lookup");
-    }
     if (!scan.rejected.empty()) {
         std::string why;
         for (const auto& [reason, n] : scan.rejected) why += (why.empty() ? "" : "; ") + reason + ": " + std::to_string(n);
@@ -467,7 +447,7 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
                    " inspected files were recognized as programs (" + why + "). Details are in the report log.");
         }
     }
-    r.fact("Executables found", std::to_string(scan.machoCount) + " (of " + std::to_string(scan.scanned) + " files inspected)");
+    r.fact("Apps found", std::to_string(scan.machoCount) + " (of " + std::to_string(scan.scanned) + " files inspected)");
     if (scan.scanned >= kMaxCandidatesScanned) r.warn("The scan stopped after " + std::to_string(kMaxCandidatesScanned) + " files.");
     if (scan.unreadable > 0) r.warn(std::to_string(scan.unreadable) + " files could not be read (compressed with an unsupported method or damaged).");
     if (vol->readErrors() > 0) r.warn(std::to_string(vol->readErrors()) + " filesystem blocks could not be read.");
@@ -489,8 +469,7 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
         r.candidates.resize(kMaxCandidatesReported);
     }
 
-    r.info("System daemons also depend on Mach IPC and launchd services, so being loadable is not enough to run them.");
-    r.warn("Stage 1 only analyzes the firmware. iLayer cannot run any of these programs yet; the list shows which stage each one needs.");
+    r.warn("Stage 1 only analyzes the firmware. iLayer cannot run any of these apps yet; the list shows which stage each one needs.");
 }
 
 }  // namespace ilayer::analysis
