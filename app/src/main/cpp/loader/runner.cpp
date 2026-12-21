@@ -5,6 +5,7 @@
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <pthread.h>
+#include <unistd.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -122,7 +123,7 @@ void* guestThread(void* arg) {
         sigaltstack(&off, nullptr);
         munmap(ss.ss_sp, kAltSize);
     }
-    ctx->done = true;
+    __atomic_store_n(&ctx->done, true, __ATOMIC_RELEASE);
     return nullptr;
 }
 
@@ -137,7 +138,8 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
         return r;
     }
     installHandlers();
-    GuestCtx ctx;
+    // Heap-allocated: if the guest hangs, its thread keeps using the context after we return.
+    GuestCtx& ctx = *new GuestCtx();
     ctx.image = &image;
     ctx.args = args.empty() ? std::vector<std::string>{"guest"} : args;
 
@@ -152,12 +154,26 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
         return r;
     }
     r.started = true;
+    // Watchdog: a guest that never returns (deadlock, infinite loop) must not freeze the caller.
+    bool finished = false;
+    for (int i = 0; i < 30 * 200; ++i) {  // 30 s
+        if (__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE)) { finished = true; break; }
+        usleep(5000);
+    }
+    if (!finished) {
+        pthread_detach(th);
+        r.crashed = true;
+        r.crash = "the program did not finish within 30 seconds (hang or deadlock)";
+        r.output = ctx.output;  // best effort snapshot; the context is leaked on purpose
+        return r;
+    }
     pthread_join(th, nullptr);
     r.completed = ctx.exited && !ctx.crashed;
     r.exitCode = ctx.exitCode;
     r.crashed = ctx.crashed;
     r.crash = ctx.crash;
     r.output = ctx.output;
+    delete &ctx;
     return r;
 }
 

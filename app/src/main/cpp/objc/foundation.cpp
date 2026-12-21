@@ -845,7 +845,7 @@ constexpr int kNeedsFree = 1 << 24, kHasCopyDispose = 1 << 25, kIsGlobal = 1 << 
 void* gStackBlock[32];
 void* gGlobalBlock[32];
 void* gMallocBlock[32];
-std::mutex gBlockMu;
+std::recursive_mutex gBlockMu;
 
 }  // namespace
 
@@ -861,7 +861,7 @@ extern "C" {
 void* ilayer_Block_copy(const void* arg) {
     if (!arg) return nullptr;
     Block* b = const_cast<Block*>(static_cast<const Block*>(arg));
-    std::lock_guard<std::mutex> lk(gBlockMu);
+    std::lock_guard<std::recursive_mutex> lk(gBlockMu);
     if (b->flags & kIsGlobal) return b;
     if (b->flags & kNeedsFree) {
         b->flags += 2;
@@ -879,7 +879,7 @@ void ilayer_Block_release(const void* arg) {
     Block* b = const_cast<Block*>(static_cast<const Block*>(arg));
     bool freeIt = false;
     {
-        std::lock_guard<std::mutex> lk(gBlockMu);
+        std::lock_guard<std::recursive_mutex> lk(gBlockMu);
         if ((b->flags & kIsGlobal) || !(b->flags & kNeedsFree)) return;
         b->flags -= 2;
         freeIt = (b->flags & kRefMask) == 0;
@@ -901,7 +901,7 @@ void ilayer_Block_object_assign(void* dst, const void* src, const int flags) {
             break;
         case 8: {  // __block variable
             Byref* s = static_cast<Byref*>(const_cast<void*>(src));
-            std::lock_guard<std::mutex> lk(gBlockMu);
+            std::lock_guard<std::recursive_mutex> lk(gBlockMu);
             Byref* f = s->forwarding;
             if (f->flags & kNeedsFree) {
                 f->flags += 2;
@@ -928,7 +928,7 @@ void ilayer_Block_object_dispose(const void* obj, const int flags) {
             Byref* b = static_cast<Byref*>(const_cast<void*>(obj))->forwarding;
             bool freeIt = false;
             {
-                std::lock_guard<std::mutex> lk(gBlockMu);
+                std::lock_guard<std::recursive_mutex> lk(gBlockMu);
                 if (!(b->flags & kNeedsFree)) return;
                 b->flags -= 2;
                 freeIt = (b->flags & kRefMask) == 0;

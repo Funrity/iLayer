@@ -22,6 +22,7 @@ jobs:
   native-tests:
     name: Native runtime tests (host)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Configure
@@ -29,7 +30,7 @@ jobs:
       - name: Build
         run: cmake --build build-host
       - name: Test
-        run: ctest --test-dir build-host --output-on-failure
+        run: ctest --test-dir build-host --output-on-failure --timeout 120
       - name: Build with AddressSanitizer and UBSan
         run: |
           cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
@@ -44,6 +45,7 @@ jobs:
     # Native ARM64 runner: here the Stage 3 loader really executes the Mach-O test programs.
     name: Native tests (ARM64, executes guest code)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
@@ -53,13 +55,14 @@ jobs:
       - name: Build
         run: cmake --build build-arm
       - name: Test (loader runs the embedded programs)
-        run: ctest --test-dir build-arm --output-on-failure
+        run: ctest --test-dir build-arm --output-on-failure --timeout 120
       - name: Show the loader self-test output
         run: ./build-arm/app/src/test/cpp/ilayer_loader_test
 
   build:
     name: Build debug APK
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
