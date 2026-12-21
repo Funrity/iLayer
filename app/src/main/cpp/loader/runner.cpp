@@ -107,6 +107,7 @@ void* guestThread(void* arg) {
         argv.push_back(nullptr);
         char* envp[] = {nullptr};
         char* apple[] = {nullptr};
+        ctx->image->runStartupHooks();
         using MainFn = int (*)(int, char**, char**, char**);
         auto fn = reinterpret_cast<MainFn>(ctx->image->entryPoint());
         ctx->exitCode = fn(static_cast<int>(ctx->args.size()), argv.data(), envp, apple);

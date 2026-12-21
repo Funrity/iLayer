@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.4.0 — Stage 3: Mach-O loader (self-test)**
+**Version 0.5.0 — Stage 4: Objective-C runtime (self-test)**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

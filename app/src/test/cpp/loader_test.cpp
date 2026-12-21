@@ -11,6 +11,7 @@
 #include "loader/runner.h"
 #include "loader/selftest.h"
 #include "loader/selftest_images.h"
+#include "objc/objc_runtime.h"
 
 namespace {
 int g_checks = 0, g_failures = 0;
@@ -37,7 +38,7 @@ void testSelfTest() {
     const SelfTestResult r = runLoaderSelfTest();
     if (!r.allPassed) std::fputs(r.toText().c_str(), stderr);
     CHECK(r.allPassed);
-    CHECK(r.cases.size() == 3);
+    CHECK(r.cases.size() == 5);
     CHECK(r.toJson().find("\"allPassed\":true") != std::string::npos);
 }
 
@@ -96,7 +97,36 @@ void testErrors() {
 
 }  // namespace
 
+void testObjcRegistration() {
+    using analysis::MemorySource;
+    MemorySource src(std::vector<uint8_t>(fixtures::k_objc_mrc, fixtures::k_objc_mrc + sizeof(fixtures::k_objc_mrc)));
+    const analysis::MachOInfo info = analysis::peekMachO(src);
+    CHECK(info.valid && info.preferred());
+    LibSystemShim libsys;
+    objc::ObjcShim shim;
+    objc::CompositeResolver res({&libsys, &shim});
+    objc::ImageSummary sum;
+    std::string err;
+    auto img = loadImage(src, *info.preferred(), res, &err, [&](LoadedImage& li, std::string& e) { return objc::registerImage(li, &sum, &e); });
+    CHECK(img != nullptr);
+    if (!img) { std::fprintf(stderr, "load: %s\n", err.c_str()); return; }
+    CHECK(sum.classes == 3 && sum.categories == 1);
+    objc::Class dog = objc::lookUpClass("Dog"), animal = objc::lookUpClass("Animal"), nso = objc::lookUpClass("NSObject");
+    CHECK(dog && animal && nso);
+    if (dog && animal && nso) {
+        CHECK(dog->superclass == animal && animal->superclass == nso);
+        CHECK(dog->isa->superclass == animal->isa);
+        CHECK(objc::classNameOf(dog) == "Dog");
+    }
+    CHECK(objc::registerSelector("scaled:") == objc::registerSelector(std::string("scaled:").c_str()));
+    CHECK(img->contains(dog, sizeof(void*)));
+    const size_t before = objc::lookUpClass("Dog") != nullptr;
+    img.reset();  // unloading must drop the classes
+    CHECK(before == 1 && objc::lookUpClass("Dog") == nullptr);
+}
+
 int main() {
+    testObjcRegistration();
     testSelfTest();
     testErrors();
     std::printf("%d checks, %d failures%s\n", g_checks, g_failures, canExecuteGuestCode() ? " (executed guest code)" : " (load-only host)");

@@ -8,6 +8,7 @@
 
 #include "../analysis/bytes.h"
 #include "../analysis/macho_peek.h"
+#include "../objc/objc_runtime.h"
 #include "libsystem_shim.h"
 #include "loader.h"
 #include "runner.h"
@@ -106,6 +107,49 @@ SelfTestCase runCase(const std::string& name, const uint8_t (&image)[N], bool ex
     return tc;
 }
 
+template <size_t N>
+SelfTestCase runObjcCase(const std::string& name, const uint8_t (&image)[N], const char* okLine) {
+    SelfTestCase tc;
+    tc.name = name;
+    Check ck{tc};
+    MemorySource src(std::vector<uint8_t>(image, image + N));
+    const analysis::MachOInfo info = analysis::peekMachO(src);
+    if (!info.valid || !info.preferred()) {
+        tc.lines.push_back("FAIL  the embedded image is not a valid Mach-O");
+        return tc;
+    }
+    LibSystemShim libsys;
+    objc::ObjcShim objcShim;
+    objc::CompositeResolver resolver({&libsys, &objcShim});
+    objc::ImageSummary sum;
+    std::string err;
+    auto img = loadImage(src, *info.preferred(), resolver, &err, [&](LoadedImage& li, std::string& e) { return objc::registerImage(li, &sum, &e); });
+    if (!img) {
+        tc.lines.push_back("FAIL  load: " + err);
+        return tc;
+    }
+    tc.lines.push_back("info  ObjC metadata: " + std::to_string(sum.classes) + " classes, " + std::to_string(sum.categories) + " categories, " +
+                       std::to_string(sum.selectorRefs) + " selector refs, " + std::to_string(sum.loadMethods) + " +load");
+    for (const auto& w : sum.warnings) tc.lines.push_back("info  warning: " + w);
+    ck.expect(img->unresolved().empty(), "every import was resolved");
+    ck.expect(sum.classes >= 1, "classes were registered");
+    ck.expect(objc::lookUpClass("NSObject") != nullptr, "NSObject is known");
+    if (canExecuteGuestCode()) {
+        tc.executed = true;
+        const RunResult r = runMain(*img, {"selftest"});
+        ck.expect(r.started, "the program started");
+        ck.expect(r.completed && !r.crashed, "the program finished" + (r.crashed ? ": " + r.crash : std::string()));
+        ck.expect(r.exitCode == 42, "main returned 42 (got " + std::to_string(r.exitCode) + ")");
+        ck.expect(r.output.find(okLine) != std::string::npos, std::string("output has \"") + okLine + "\"");
+        if (r.crashed) tc.lines.push_back("info  crash: " + r.crash);
+        if (!r.output.empty()) tc.lines.push_back("info  program output: " + r.output);
+    } else {
+        tc.lines.push_back("info  execution skipped: this host cannot run ARM64 code");
+    }
+    tc.passed = ck.ok;
+    return tc;
+}
+
 std::string jsonEscape(const std::string& s) {
     std::string o;
     for (unsigned char ch : s) {
@@ -141,6 +185,8 @@ SelfTestResult runLoaderSelfTest() {
     r.cases.push_back(runCase("Classic dyld info (iOS 12 style)", fixtures::k_selftest_classic, false, false));
     r.cases.push_back(runCase("Chained fixups (iOS 14 style)", fixtures::k_selftest_chained, false, true));
     r.cases.push_back(runCase("Unresolved import trap", fixtures::k_trap_classic, true, false));
+    r.cases.push_back(runObjcCase("Objective-C runtime, manual retain/release", fixtures::k_objc_mrc, "objc mrc ok"));
+    r.cases.push_back(runObjcCase("Objective-C runtime, ARC", fixtures::k_objc_arc, "objc arc ok"));
     r.allPassed = true;
     for (const auto& c : r.cases) r.allPassed = r.allPassed && c.passed;
     return r;

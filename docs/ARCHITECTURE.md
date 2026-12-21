@@ -139,3 +139,17 @@ outside guest code) turn crashes into a `RunResult`; `exit()` unwinds with
 
 `loader/selftest.cpp` ties it together for the app (JNI `nativeRunLoaderSelfTest`)
 and the tests (`ilayer_loader_test`).
+
+## Objective-C runtime (Stage 4)
+
+`objc/objc_runtime.{h,cpp}`. Registered from the loader's `FixupHook` (segments still writable):
+classes (`__objc_classlist`), categories, protocols (counted), selector references (re-pointed to
+interned selectors), `+load` (run on the guest thread right before `main`).
+
+- `objc_msgSend` / `msgSendSuper(2)` are AArch64 assembly trampolines that preserve x0–x8 and q0–q7
+  and tail-jump to the IMP found by a C++ lookup. No method cache yet (plain hash lookup).
+- Built-in `NSObject` (alloc/init/retain/release/isKindOfClass/respondsToSelector/…), MRC and ARC entry
+  points (`objc_retain`, `objc_storeStrong`, autorelease pools, `objc_alloc_init`, …).
+- Not supported: dynamic class creation, weak references, exceptions, associated objects, ivar sliding,
+  Swift classes. Small (relative) method lists are implemented but untested (no fixture produces them).
+- Execution is verified only by the ARM64 CI job and the on-device self-test; x86 hosts check registration.

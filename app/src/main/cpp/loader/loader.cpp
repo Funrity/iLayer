@@ -3,6 +3,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -25,6 +26,11 @@ uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 
 uint64_t alignUp(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
+struct RawSection {
+    std::string segment, name;
+    uint64_t addr = 0, size = 0;
+};
+
 struct Segment {
     std::string name;
     uint64_t vmAddr = 0, vmSize = 0, fileOff = 0, fileSize = 0;
@@ -40,6 +46,7 @@ struct Ctx {
     uint64_t lowAddr = 0;    // vmaddr of the first mapped segment
     uint64_t span = 0;
     std::vector<Segment> segs;
+    std::vector<RawSection> rawSections;
     std::vector<std::string> dylibs;
     std::string error;
     std::map<std::string, uintptr_t> traps;
@@ -355,8 +362,21 @@ bool runChained(Ctx& c, const std::vector<uint8_t>& blob) {
 }  // namespace
 
 LoadedImage::~LoadedImage() {
+    for (auto it = unload_.rbegin(); it != unload_.rend(); ++it) (*it)();
     if (mapStart_) munmap(reinterpret_cast<void*>(mapStart_), mapLen_);
     if (trapBase_) munmap(reinterpret_cast<void*>(trapBase_), trapLen_);
+}
+
+const SectionInfo* LoadedImage::findSection(const std::string& segment, const std::string& name) const {
+    for (const auto& s : sections_)
+        if (s.segment == segment && s.name == name) return &s;
+    return nullptr;
+}
+
+const SectionInfo* LoadedImage::findSection(const std::string& name) const {
+    for (const auto& s : sections_)
+        if (s.name == name) return &s;
+    return nullptr;
 }
 
 void* LoadedImage::findSymbol(const std::string& name) const {
@@ -378,7 +398,9 @@ std::string LoadedImage::describeAddress(uintptr_t addr) const {
     return "";
 }
 
-std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& slice, SymbolResolver& resolver, std::string* error) {
+std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& slice, SymbolResolver& resolver, std::string* error,
+                                       FixupHook hook) {
+    static std::atomic<uint64_t> nextId{1};
     auto fail = [&](const std::string& m) -> std::unique_ptr<LoadedImage> {
         if (error) *error = m;
         return nullptr;
@@ -422,6 +444,16 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
                     s.vmAddr = rd64(lc + 24); s.vmSize = rd64(lc + 32); s.fileOff = rd64(lc + 40); s.fileSize = rd64(lc + 48);
                     s.initProt = rd32(lc + 60);
                     s.mapped = s.name != "__PAGEZERO" && s.vmSize > 0;
+                    const uint32_t nsects = rd32(lc + 64);
+                    for (uint32_t k = 0; k < nsects && k < 256 && 72 + (k + 1) * 80ull <= sz; ++k) {
+                        const uint8_t* sp = lc + 72 + static_cast<size_t>(k) * 80;
+                        RawSection rs;
+                        rs.name.assign(reinterpret_cast<const char*>(sp), strnlen(reinterpret_cast<const char*>(sp), 16));
+                        rs.segment.assign(reinterpret_cast<const char*>(sp + 16), strnlen(reinterpret_cast<const char*>(sp + 16), 16));
+                        rs.addr = rd64(sp + 32);
+                        rs.size = rd64(sp + 40);
+                        c.rawSections.push_back(std::move(rs));
+                    }
                     c.segs.push_back(std::move(s));
                 }
                 break;
@@ -469,6 +501,7 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
     if (lo & (kPage - 1)) return fail("the first segment is not page aligned");
 
     auto img = std::unique_ptr<LoadedImage>(new LoadedImage());
+    img->id_ = nextId++;
     img->mapLen_ = static_cast<size_t>(span + kPage);
     void* m = mmap(nullptr, img->mapLen_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return fail("cannot reserve " + std::to_string(span >> 10) + " KiB of address space");
@@ -518,6 +551,11 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
     }
     if (!ok) return fail(c.error.empty() ? "fixups failed" : c.error);
 
+    for (const auto& rs : c.rawSections) {
+        if (rs.addr < lo || rs.addr - lo > span || rs.size > span - (rs.addr - lo)) continue;  // outside the mapping (e.g. PAGEZERO)
+        img->sections_.push_back({rs.segment, rs.name, img->base_ + static_cast<uintptr_t>(rs.addr - lo), rs.size});
+    }
+
     // Defined symbols (for lookups such as "_main").
     if (nsyms && symOff && strOff && strSize <= (64u << 20)) {
         std::vector<uint8_t> nl, st;
@@ -531,6 +569,11 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
                 img->symbols_.emplace(std::string(s, strnlen(s, st.size() - strx)), rd64(e + 8));
             }
         }
+    }
+
+    if (hook) {
+        std::string hookError;
+        if (!hook(*img, hookError)) return fail(hookError.empty() ? "the post-fixup hook failed" : hookError);
     }
 
     // Final protections, then make freshly written code visible to the CPU.
