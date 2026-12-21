@@ -1,5 +1,7 @@
 #include "objc_runtime.h"
 
+#include "objc_internal.h"
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -157,6 +159,7 @@ namespace {
 
 void* retainObject(void* obj) {
     if (!obj) return nullptr;
+    if (detail::isBlockObject(obj)) return detail::blockRetain(obj);
     std::lock_guard<std::recursive_mutex> lk(st().mu);
     auto it = st().live.find(obj);
     if (it != st().live.end() && it->second > 0) ++it->second;
@@ -170,6 +173,10 @@ void deallocObject(void* obj) {
 
 void releaseObject(void* obj) {
     if (!obj) return;
+    if (detail::isBlockObject(obj)) {
+        detail::blockRelease(obj);
+        return;
+    }
     bool dealloc = false;
     {
         std::lock_guard<std::recursive_mutex> lk(st().mu);
@@ -453,6 +460,7 @@ void initBuiltins() {
         addNative(c, "performSelector:withObject:", reinterpret_cast<void*>(nso_performSelector1));
         addNative(c, "dealloc", reinterpret_cast<void*>(nso_dealloc));
         infoOf(c)->instanceSize = sizeof(void*);
+        detail::initFoundation();
     });
 }
 
@@ -723,18 +731,24 @@ namespace {
 
 }  // namespace
 
-void* ObjcShim::resolve(const std::string& library, const std::string& symbol) {
-    if (!library.empty() && library.rfind("/usr/lib/libobjc", 0) != 0) return nullptr;
+void* ObjcShim::resolve(const std::string&, const std::string& symbol) {
+    // Resolution is by symbol name; the library a binary names does not matter (libobjc,
+    // Foundation, CoreFoundation and libSystem's blocks runtime are all served from here).
     initBuiltins();
-    if (symbol == "_OBJC_CLASS_$_NSObject") return &g_nsobject;
-    if (symbol == "_OBJC_METACLASS_$_NSObject") return &g_nsobjectMeta;
     if (symbol == "__objc_empty_cache") return g_emptyCache;
     if (symbol == "__objc_empty_vtable") return g_emptyVtable;
+    static const char kClassPrefix[] = "_OBJC_CLASS_$_";
+    static const char kMetaPrefix[] = "_OBJC_METACLASS_$_";
+    if (symbol.rfind(kClassPrefix, 0) == 0) return lookUpClass(symbol.substr(sizeof(kClassPrefix) - 1));
+    if (symbol.rfind(kMetaPrefix, 0) == 0) {
+        Class c = lookUpClass(symbol.substr(sizeof(kMetaPrefix) - 1));
+        return c ? static_cast<void*>(c->isa) : nullptr;
+    }
 #define X(name, fn) \
     if (symbol == name) return reinterpret_cast<void*>(&fn);
     ILAYER_OBJC_EXPORTS(X)
 #undef X
-    return nullptr;
+    return detail::foundationResolve(symbol);
 }
 
 void* CompositeResolver::resolve(const std::string& library, const std::string& symbol) {
@@ -742,6 +756,46 @@ void* CompositeResolver::resolve(const std::string& library, const std::string& 
         if (void* r = p->resolve(library, symbol)) return r;
     return nullptr;
 }
+
+
+namespace detail {
+
+Class defineNativeClass(const char* name, Class super, uint32_t instanceSize) {
+    // Only called from initFoundation(), i.e. from inside initBuiltins()'s call_once.
+    std::lock_guard<std::recursive_mutex> lk(st().mu);
+    Class cls = new ObjcClass{};
+    Class meta = new ObjcClass{};
+    Class rootMeta = &g_nsobjectMeta;
+    Class superMeta = super ? super->isa : &g_nsobject;
+    *cls = {meta, super, g_emptyCache, 0, 0};
+    *meta = {rootMeta, superMeta, g_emptyCache, 0, 0};
+    auto mk = [&](Class c, bool isMeta, uint32_t size) {
+        auto ci = std::make_unique<ClassInfo>();
+        ci->cls = c;
+        ci->name = name;
+        ci->meta = isMeta;
+        ci->instanceSize = size;
+        ci->initialized = true;
+        ci->loaded = true;
+        st().classes[c] = std::move(ci);
+    };
+    mk(cls, false, instanceSize);
+    mk(meta, true, sizeof(ObjcClass));
+    st().byName[name] = cls;
+    return cls;
+}
+
+void addNativeMethod(Class cls, const char* name, void* fn) { addNative(cls, name, fn); }
+void addNativeClassMethod(Class cls, const char* name, void* fn) { addNative(cls->isa, name, fn); }
+void* allocInstance(Class cls) { return instanceOf(cls); }
+void* retainObj(void* o) { return retainObject(o); }
+void releaseObj(void* o) { releaseObject(o); }
+void* autoreleaseObj(void* o) { return autoreleaseObject(o); }
+void nsobjectDealloc(void* self) { nso_dealloc(self, nullptr); }
+IMP lookupForSendImp(void* self, SEL s) { return lookupForSend(self, s); }
+bool isKindOf(void* obj, Class cls) { return obj && nso_isKindOfClass(obj, nullptr, cls); }
+
+}  // namespace detail
 
 }  // namespace ilayer::objc
 

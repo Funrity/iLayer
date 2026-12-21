@@ -153,3 +153,20 @@ interned selectors), `+load` (run on the guest thread right before `main`).
 - Not supported: dynamic class creation, weak references, exceptions, associated objects, ivar sliding,
   Swift classes. Small (relative) method lists are implemented but untested (no fixture produces them).
 - Execution is verified only by the ARM64 CI job and the on-device self-test; x86 hosts check registration.
+
+## Foundation subset (Stage 5)
+
+`objc/foundation.cpp`: native NSString/NSMutableString (constant strings use the
+`___CFConstantStringClassReference` layout, UTF-16 literals are converted on first use),
+NSNumber, NSArray/NSMutableArray, NSDictionary/NSMutableDictionary (insertion order, linear
+lookup), NSNull, `NSLog`, `printf`, `NSStringFromClass`, `NSClassFromString`, and the blocks
+runtime (`_Block_copy/release`, `_Block_object_assign/dispose`, `__block` variables, `objc_retainBlock`).
+Literals, subscripting, fast enumeration (`for in`) and ARC block copies are covered by `foundation.m`.
+
+- Darwin variadics: every variadic argument is on the stack, so `NSLog`, `stringWithFormat:`,
+  `appendFormat:`, `arrayWithObjects:` and `dictionaryWithObjectsAndKeys:` enter through small
+  assembly stubs that pass the stack pointer to C++ (`formatWithArgs`).
+- Resolution is by symbol name, whatever library a binary names.
+- Not done: NSData, NSDate, NSBundle, NSFileManager, NSUserDefaults, NSError, NSRunLoop, NSSet,
+  sorting, KVC/KVO, threads. `NSLog` prints only the message (no timestamp/process prefix).
+  Dictionary description order and quoting are approximations of Apple's.

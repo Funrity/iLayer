@@ -5,5 +5,7 @@ install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1292.60.1
 exports:
   - targets:         [ arm64-ios ]
-    symbols:         [ _puts, _write, _exit, _malloc, _free, _strlen, dyld_stub_binder ]
+    symbols:         [ _puts, _write, _exit, _malloc, _free, _strlen, _printf, __NSConcreteStackBlock, __NSConcreteGlobalBlock,
+                       __Block_copy, __Block_release, __Block_object_assign, __Block_object_dispose,
+                       dyld_stub_binder ]
 ...

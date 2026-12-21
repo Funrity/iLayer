@@ -187,6 +187,7 @@ SelfTestResult runLoaderSelfTest() {
     r.cases.push_back(runCase("Unresolved import trap", fixtures::k_trap_classic, true, false));
     r.cases.push_back(runObjcCase("Objective-C runtime, manual retain/release", fixtures::k_objc_mrc, "objc mrc ok"));
     r.cases.push_back(runObjcCase("Objective-C runtime, ARC", fixtures::k_objc_arc, "objc arc ok"));
+    r.cases.push_back(runObjcCase("Foundation: strings, collections, blocks, NSLog", fixtures::k_foundation, "foundation ok"));
     r.allPassed = true;
     for (const auto& c : r.cases) r.allPassed = r.allPassed && c.passed;
     return r;

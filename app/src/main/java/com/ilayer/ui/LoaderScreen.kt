@@ -63,7 +63,7 @@ fun LoaderScreen(viewModel: LoaderViewModel, onBack: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Stage 3–4 self-test", style = MaterialTheme.typography.titleLarge)
+                    Text("Stage 3–5 self-test", style = MaterialTheme.typography.titleLarge)
                     Text(
                         "Loads three small arm64 iOS programs built into the app: it maps them into memory, applies " +
                             "rebases and binds (classic and chained fixups), binds imports to a tiny libSystem " +

@@ -11,6 +11,7 @@
 #include "loader/runner.h"
 #include "loader/selftest.h"
 #include "loader/selftest_images.h"
+#include "objc/objc_internal.h"
 #include "objc/objc_runtime.h"
 
 namespace {
@@ -38,7 +39,7 @@ void testSelfTest() {
     const SelfTestResult r = runLoaderSelfTest();
     if (!r.allPassed) std::fputs(r.toText().c_str(), stderr);
     CHECK(r.allPassed);
-    CHECK(r.cases.size() == 5);
+    CHECK(r.cases.size() == 6);
     CHECK(r.toJson().find("\"allPassed\":true") != std::string::npos);
 }
 
@@ -125,7 +126,78 @@ void testObjcRegistration() {
     CHECK(before == 1 && objc::lookUpClass("Dog") == nullptr);
 }
 
+// Native Foundation classes are plain C++, so they can be driven directly on any host.
+void* msgSend(void* self, const char* sel, void* a = nullptr, void* b = nullptr) {
+    return reinterpret_cast<void* (*)(void*, const char*, void*, void*)>(objc::lookupMethod(*static_cast<objc::Class*>(self), objc::registerSelector(sel)))(self, objc::registerSelector(sel), a, b);
+}
+void* clsSend(const char* cls, const char* sel, void* a = nullptr, void* b = nullptr) {
+    objc::Class c = objc::lookUpClass(cls);
+    return reinterpret_cast<void* (*)(void*, const char*, void*, void*)>(objc::lookupMethod(c->isa, objc::registerSelector(sel)))(c, objc::registerSelector(sel), a, b);
+}
+std::string utf8(void* s) { return reinterpret_cast<const char* (*)(void*, const char*)>(objc::lookupMethod(*static_cast<objc::Class*>(s), objc::registerSelector("UTF8String")))(s, "UTF8String"); }
+
+void testFoundationNative() {
+    objc::ObjcShim shim;
+    CHECK(shim.resolve("", "_OBJC_CLASS_$_NSString") != nullptr);  // also initializes the runtime
+    CHECK(shim.resolve("", "___CFConstantStringClassReference") == objc::lookUpClass("NSConstantString"));
+    CHECK(shim.resolve("", "__NSConcreteStackBlock") != nullptr && shim.resolve("", "_NSLog") != nullptr);
+    CHECK(shim.resolve("", "_OBJC_METACLASS_$_NSArray") == objc::lookUpClass("NSArray")->isa);
+
+    // formatting with Darwin-style 8-byte argument slots
+    double pi = 3.14159;
+    uint64_t pib;
+    std::memcpy(&pib, &pi, 8);
+    const char* word = "x";
+    uint64_t args[] = {7, reinterpret_cast<uint64_t>(word), pib, 1234567890123ull, 'Z', 255, 0xFFFFFFFF00000005ull};
+    CHECK(objc::detail::formatWithArgs("%d-%s-%.2f-%ld-%c-%x-%d-%%", args) == "7-x-3.14-1234567890123-Z-ff-5-%");
+
+    // NSString
+    void* s = clsSend("NSString", "stringWithUTF8String:", const_cast<char*>("h\xc3\xa9llo"));  // "héllo": 6 bytes, 5 UTF-16 units
+    CHECK(reinterpret_cast<unsigned long>(msgSend(s, "length")) == 5);
+    void* t = msgSend(s, "stringByAppendingString:", clsSend("NSString", "stringWithUTF8String:", const_cast<char*>("!")));
+    CHECK(utf8(t) == "h\xc3\xa9llo!");
+    CHECK(msgSend(s, "isEqualToString:", s) != nullptr);
+    CHECK(reinterpret_cast<unsigned long>(msgSend(s, "hash")) == reinterpret_cast<unsigned long>(msgSend(clsSend("NSString", "stringWithUTF8String:", const_cast<char*>("h\xc3\xa9llo")), "hash")));
+
+    // NSArray / NSMutableArray and reference counting
+    void* ma = clsSend("NSMutableArray", "array");
+    msgSend(ma, "retain");
+    void* item = clsSend("NSObject", "new");
+    const size_t live0 = objc::liveObjectCount();
+    msgSend(ma, "addObject:", item);
+    msgSend(ma, "addObject:", s);
+    CHECK(reinterpret_cast<unsigned long>(msgSend(ma, "count")) == 2);
+    CHECK(msgSend(ma, "objectAtIndex:", reinterpret_cast<void*>(1)) == s);
+    msgSend(item, "release");  // the array still holds it
+    CHECK(objc::liveObjectCount() == live0);
+    msgSend(ma, "removeObjectAtIndex:", reinterpret_cast<void*>(0));
+    CHECK(objc::liveObjectCount() == live0 - 1);  // the item was freed
+    CHECK(reinterpret_cast<unsigned long>(msgSend(ma, "count")) == 1);
+    msgSend(ma, "release");
+
+    // NSDictionary
+    void* md = clsSend("NSMutableDictionary", "dictionary");
+    msgSend(md, "retain");
+    void* key = clsSend("NSString", "stringWithUTF8String:", const_cast<char*>("k"));
+    void* key2 = clsSend("NSString", "stringWithUTF8String:", const_cast<char*>("k"));  // equal, different object
+    void* num = clsSend("NSNumber", "numberWithBool:", reinterpret_cast<void*>(1));
+    msgSend(md, "setObject:forKey:", num, key);
+    msgSend(md, "setObject:forKey:", s, key2);  // replaces
+    CHECK(reinterpret_cast<unsigned long>(msgSend(md, "count")) == 1);
+    CHECK(msgSend(md, "objectForKey:", key) == s);
+    CHECK(msgSend(md, "objectForKey:", clsSend("NSString", "stringWithUTF8String:", const_cast<char*>("none"))) == nullptr);
+    msgSend(md, "release");
+
+    // NSNumber
+    void* n = clsSend("NSNumber", "numberWithInt:", reinterpret_cast<void*>(42));
+    CHECK(utf8(msgSend(n, "description")) == "42");
+    void* dn = reinterpret_cast<void* (*)(void*, const char*, double)>(objc::lookupMethod(objc::lookUpClass("NSNumber")->isa, objc::registerSelector("numberWithDouble:")))(objc::lookUpClass("NSNumber"), "numberWithDouble:", 0.1);
+    CHECK(utf8(msgSend(dn, "description")) == "0.1");
+    CHECK(utf8(msgSend(msgSend(clsSend("NSArray", "array"), "description"), "self")) == "(\n)");
+}
+
 int main() {
+    testFoundationNative();
     testObjcRegistration();
     testSelfTest();
     testErrors();

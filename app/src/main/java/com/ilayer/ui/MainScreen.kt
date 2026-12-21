@@ -121,7 +121,7 @@ private fun Header(appVersion: String) {
             modifier = Modifier.padding(top = 8.dp),
         ) {
             Text(
-                text = "Version $appVersion · Stage 4",
+                text = "Version $appVersion · Stage 5",
                 style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             )
