@@ -170,3 +170,22 @@ Literals, subscripting, fast enumeration (`for in`) and ARC block copies are cov
 - Not done: NSData, NSDate, NSBundle, NSFileManager, NSUserDefaults, NSError, NSRunLoop, NSSet,
   sorting, KVC/KVO, threads. `NSLog` prints only the message (no timestamp/process prefix).
   Dictionary description order and quoting are approximations of Apple's.
+
+## arm64e without PAC (experimental)
+
+`loader/pac_patch.{h,cpp}`. arm64e images are loaded on CPUs without pointer authentication by
+rewriting every PAuth instruction in place (all are 4 bytes): `RETAA/RETAB`→`RET`, `BRAA*/BLRAA*`→
+`BR/BLR`, `LDRAA/LDRAB`→`LDR/LDUR`, `PAC*/AUT*/XPAC*`→`NOP`, `PACGA`→`MOV Xd,#0`, and the hint forms
+(`PACIASP`, `AUTIASP`, `XPACLRI`, ...)→`NOP` (they are real on CPUs that have PAC, so they must go
+too). Nothing is ever signed, so authentication always "succeeds". `LC_DATA_IN_CODE` ranges are skipped.
+Authenticated fixups are decoded and stripped: chained formats 1/9/12 and arm64e threaded binds
+(`BIND_OPCODE_THREADED`, dyld_chained_ptr_arm64e_* layouts).
+
+- Verified: the rewriter against llvm-mc encodings (both sides assembled by llvm-mc, plus a
+  590k-word cross-check against LLVM's disassembler: exactly the same set recognised), an
+  assembly arm64e program in the self-test (CI ARM64 job / device).
+- Not verified (no sample available): the arm64e fixup decoding on real binaries. Classic rebases that
+  hold an encoded pointer are refused with a message naming the value.
+- `LDRAA/LDRAB` with offsets below -256 (or write-back outside -256..255) have no single-instruction
+  equivalent; the load is refused and the first location is reported.
+- This does not make system apps run: their real code is in the dyld shared cache.

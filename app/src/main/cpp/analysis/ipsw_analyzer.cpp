@@ -493,7 +493,7 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
         r.candidates.resize(kMaxCandidatesReported);
     }
 
-    r.warn("Most system apps are tiny stubs whose real code lives in the dyld shared cache, and arm64e (A12+) apps need pointer authentication, so they will not run yet. \"Try to run\" shows what each one needs.");
+    r.warn("Most system apps are tiny stubs whose real code lives in the dyld shared cache, so they will not run yet. arm64e (A12+) apps are loaded with their pointer-authentication instructions rewritten (experimental). \"Try to run\" shows what each one needs.");
 }
 
 bool readIpswFile(const ZipArchive& zip, const std::string& filePath, std::vector<uint8_t>& out, uint64_t maxBytes, std::string* error) {

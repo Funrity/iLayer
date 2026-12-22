@@ -45,6 +45,9 @@ struct LoadStats {
     bool chained = false;
     size_t resolvedImports = 0;    // distinct symbols bound to real code
     size_t unresolvedImports = 0;  // distinct symbols bound to traps
+    size_t pacPatched = 0;         // arm64e: PAuth instructions rewritten into plain ones
+    size_t pacUnpatchable = 0;
+    std::string firstUnpatchable;
 };
 
 struct SectionInfo {

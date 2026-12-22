@@ -108,7 +108,7 @@ SelfTestCase runCase(const std::string& name, const uint8_t (&image)[N], bool ex
 }
 
 template <size_t N>
-SelfTestCase runObjcCase(const std::string& name, const uint8_t (&image)[N], const char* okLine) {
+SelfTestCase runObjcCase(const std::string& name, const uint8_t (&image)[N], const char* okLine, size_t minClasses = 1, bool expectPac = false) {
     SelfTestCase tc;
     tc.name = name;
     Check ck{tc};
@@ -132,7 +132,11 @@ SelfTestCase runObjcCase(const std::string& name, const uint8_t (&image)[N], con
                        std::to_string(sum.selectorRefs) + " selector refs, " + std::to_string(sum.loadMethods) + " +load");
     for (const auto& w : sum.warnings) tc.lines.push_back("info  warning: " + w);
     ck.expect(img->unresolved().empty(), "every import was resolved");
-    ck.expect(sum.classes >= 1, "classes were registered");
+    ck.expect(sum.classes >= minClasses, "classes were registered");
+    if (expectPac) {
+        tc.lines.push_back("info  arm64e: " + std::to_string(img->stats().pacPatched) + " PAuth instructions rewritten");
+        ck.expect(img->stats().pacPatched >= 10, "PAuth instructions were rewritten");
+    }
     ck.expect(objc::lookUpClass("NSObject") != nullptr, "NSObject is known");
     if (canExecuteGuestCode()) {
         tc.executed = true;
@@ -188,6 +192,7 @@ SelfTestResult runLoaderSelfTest() {
     r.cases.push_back(runObjcCase("Objective-C runtime, manual retain/release", fixtures::k_objc_mrc, "objc mrc ok"));
     r.cases.push_back(runObjcCase("Objective-C runtime, ARC", fixtures::k_objc_arc, "objc arc ok"));
     r.cases.push_back(runObjcCase("Foundation: strings, collections, blocks, NSLog", fixtures::k_foundation, "foundation ok"));
+    r.cases.push_back(runObjcCase("arm64e: PAuth instructions rewritten", fixtures::k_arm64e_pac, "arm64e ok", 0, true));
     r.allPassed = true;
     for (const auto& c : r.cases) r.allPassed = r.allPassed && c.passed;
     return r;

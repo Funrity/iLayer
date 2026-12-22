@@ -1,5 +1,7 @@
 #include "loader.h"
 
+#include "pac_patch.h"
+
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -29,6 +31,7 @@ uint64_t alignUp(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 struct RawSection {
     std::string segment, name;
     uint64_t addr = 0, size = 0;
+    uint32_t flags = 0;
 };
 
 struct Segment {
@@ -55,6 +58,7 @@ struct Ctx {
     LoadStats* stats = nullptr;
     std::map<std::string, void*> resolvedCache;
     uint64_t slide = 0;
+    bool arm64e = false;  // authenticated pointers are decoded and stripped (see applyArm64ePointer)
 
     bool fail(const std::string& m) { if (error.empty()) error = m; return false; }
 
@@ -158,14 +162,71 @@ bool storePointer(Ctx& c, uint64_t vmaddr, uint64_t value) {
     return true;
 }
 
+std::string hex64(uint64_t v) {
+    char b[24];
+    std::snprintf(b, sizeof(b), "%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
 bool addToPointer(Ctx& c, uint64_t vmaddr, uint64_t delta) {
     uint8_t* p = c.at(vmaddr, 8);
     if (!p) return c.fail("rebase address is outside the image");
     uint64_t v;
     std::memcpy(&v, p, 8);
+    if (c.arm64e && (v >> 62) != 0 && (v >> 56) != 0xFF) {
+        return c.fail("arm64e rebase at +0x" + hex64(vmaddr) + " holds an encoded pointer (0x" + hex64(v) + "); this encoding is not understood");
+    }
     v += delta;
     std::memcpy(p, &v, 8);
     return true;
+}
+
+// ------------------------------------------------- arm64e (authenticated) pointers --
+//
+// The on-disk formats are the dyld_chained_ptr_arm64e_* layouts (also used by threaded binds in
+// LC_DYLD_INFO). PAC fields are dropped: pointers are stored unsigned, matching the
+// instruction rewriting in pac_patch.cpp. `format`: 1 = ARM64E (unauthenticated target is a
+// vmaddr), 9 = USERLAND and 12 = USERLAND24 (unauthenticated target is an offset from the base).
+// Returns false on a bad ordinal; *delta = number of 8-byte strides to the next fixup (0 = end).
+bool applyArm64ePointer(Ctx& c, uint8_t* p, int format, const std::vector<uint64_t>& targets, uint64_t* delta) {
+    const uint64_t v = rd64(p);
+    const bool isAuth = (v >> 63) & 1, isBind = (v >> 62) & 1;
+    *delta = (v >> 51) & 0x7FF;
+    const uint64_t base = reinterpret_cast<uintptr_t>(c.mem);
+    uint64_t out;
+    if (isBind) {
+        const uint64_t ord = format == 12 ? (v & 0xFFFFFF) : (v & 0xFFFF);
+        if (ord >= targets.size()) return c.fail("arm64e bind ordinal " + std::to_string(ord) + " is out of range");
+        int64_t addend = 0;
+        if (!isAuth) {
+            addend = static_cast<int64_t>((v >> 32) & 0x7FFFF);
+            if (addend & 0x40000) addend -= 0x80000;  // 19-bit signed
+        }
+        out = targets[ord] + static_cast<uint64_t>(addend);
+        ++c.stats->binds;
+    } else if (isAuth) {
+        out = base + (v & 0xFFFFFFFFull);  // runtime offset from the image base
+        ++c.stats->rebases;
+    } else {
+        const uint64_t target = v & 0x7FFFFFFFFFFull, high8 = (v >> 43) & 0xFF;
+        out = (high8 << 56) | (format == 1 ? target + c.slide : base + target);
+        ++c.stats->rebases;
+    }
+    std::memcpy(p, &out, 8);
+    return true;
+}
+
+bool applyArm64eChain(Ctx& c, uint64_t vmaddr, const std::vector<uint64_t>& targets) {
+    uint64_t addr = vmaddr;
+    for (size_t guard = 0; guard < (1u << 24); ++guard) {
+        uint8_t* p = c.at(addr, 8);
+        if (!p) return c.fail("arm64e fixup chain leaves the image");
+        uint64_t delta;
+        if (!applyArm64ePointer(c, p, 1, targets, &delta)) return false;
+        if (delta == 0) return true;
+        addr += delta * 8;
+    }
+    return c.fail("arm64e fixup chain is too long");
 }
 
 bool runRebase(Ctx& c, const uint8_t* data, size_t size) {
@@ -223,12 +284,19 @@ bool runBind(Ctx& c, const uint8_t* data, size_t size, bool lazy) {
     int64_t addend = 0;
     int seg = 0;
     uint64_t off = 0;
+    bool threaded = false;           // arm64e: DO_BIND fills an ordinal table, APPLY walks pointer chains
+    std::vector<uint64_t> table;
     auto doBind = [&]() -> bool {
         uint64_t addr, target;
         if (!segAddress(c, seg, off, &addr)) return false;
         if (type != 1) return c.fail("unsupported bind type");
         if (ordinal == 0 && sym.empty()) return c.fail("bind without a symbol");
         if (!c.importAddress(ordinal, sym, weakImport, &target)) return false;
+        if (threaded) {
+            if (table.size() >= (1u << 20)) return c.fail("threaded bind ordinal table is too large");
+            table.push_back(target + static_cast<uint64_t>(addend));
+            return true;
+        }
         if (!storePointer(c, addr, target + static_cast<uint64_t>(addend))) return false;
         lazy ? ++c.stats->lazyBinds : ++c.stats->binds;
         return true;
@@ -263,7 +331,23 @@ bool runBind(Ctx& c, const uint8_t* data, size_t size, bool lazy) {
                 for (uint64_t i = 0; i < n; ++i) { if (!doBind()) return false; off += 8 + skip; }
                 break;
             }
-            default: return c.fail("unsupported bind opcode (threaded binds are arm64e only)");
+            case 0xD0:  // BIND_OPCODE_THREADED
+                if (imm == 0) {  // SET_BIND_ORDINAL_TABLE_SIZE_ULEB
+                    const uint64_t n = r.uleb();
+                    if (n > (1u << 20)) return c.fail("threaded bind ordinal table is too large");
+                    threaded = true;
+                    table.clear();
+                    table.reserve(static_cast<size_t>(n));
+                } else if (imm == 1) {  // APPLY
+                    if (!threaded) return c.fail("threaded bind APPLY before the ordinal table size");
+                    uint64_t addr;
+                    if (!segAddress(c, seg, off, &addr)) return false;
+                    if (!applyArm64eChain(c, addr, table)) return false;
+                } else {
+                    return c.fail("unknown threaded bind sub-opcode");
+                }
+                break;
+            default: return c.fail("unsupported bind opcode");
         }
     }
     return r.ok || c.fail("truncated bind stream");
@@ -326,7 +410,9 @@ bool runChained(Ctx& c, const std::vector<uint8_t>& blob) {
         const uint16_t pageSize = rd16(si + 4), format = rd16(si + 6);
         const uint64_t segOffset = rd64(si + 8);
         const uint16_t pageCount = rd16(si + 20);
-        if (format != 2 && format != 6) return c.fail("chained fixup pointer format " + std::to_string(format) + " is not supported (arm64e formats need pointer authentication)");
+        const bool e64 = format == 1 || format == 9 || format == 12;
+        if (format != 2 && format != 6 && !e64) return c.fail("chained fixup pointer format " + std::to_string(format) + " is not supported");
+        if (e64 && !c.arm64e) return c.fail("arm64e chained fixup format in an image that is not arm64e");
         if (pageSize == 0 || static_cast<uint64_t>(startsOff) + segInfoOff + 22 + static_cast<uint64_t>(pageCount) * 2 > blob.size())
             return c.fail("chained page starts are out of range");
         for (uint16_t pg = 0; pg < pageCount; ++pg) {
@@ -337,6 +423,13 @@ bool runChained(Ctx& c, const std::vector<uint8_t>& blob) {
             for (size_t guard = 0; guard < (1u << 24); ++guard) {
                 uint8_t* p = c.atOffset(off, 8);
                 if (!p) return c.fail("chained fixup address is outside the image");
+                if (e64) {
+                    uint64_t delta;
+                    if (!applyArm64ePointer(c, p, format, targets, &delta)) return false;
+                    if (delta == 0) break;
+                    off += delta * 8;
+                    continue;
+                }
                 const uint64_t v = rd64(p);
                 const uint64_t next = (v >> 51) & 0xFFF;
                 uint64_t out;
@@ -406,7 +499,6 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
         return nullptr;
     };
     if (!slice.is64 || !slice.isArm64()) return fail("only 64-bit ARM Mach-O images can be loaded");
-    if (slice.isArm64e()) return fail("arm64e image: needs pointer authentication, which this loader does not support");
     if (slice.fileType != 2 && slice.fileType != 6 && slice.fileType != 8) return fail("only executables, dylibs and bundles can be loaded");
 
     const uint64_t base0 = slice.offset;
@@ -429,6 +521,8 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
     uint32_t ropOff = 0, ropSize = 0, bindOff = 0, bindSize = 0, lazyOff = 0, lazySize = 0;
     uint32_t chainOff = 0, chainSize = 0, symOff = 0, nsyms = 0, strOff = 0, strSize = 0;
     bool hasMain = false, encrypted = false;
+    uint32_t dicOff = 0, dicSize = 0;  // LC_DATA_IN_CODE
+    c.arm64e = slice.isArm64e();
     uint64_t entryOff = 0;
     size_t pos = 0;
     for (uint32_t i = 0; i < ncmds; ++i) {
@@ -452,6 +546,7 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
                         rs.segment.assign(reinterpret_cast<const char*>(sp + 16), strnlen(reinterpret_cast<const char*>(sp + 16), 16));
                         rs.addr = rd64(sp + 32);
                         rs.size = rd64(sp + 40);
+                        rs.flags = rd32(sp + 64);
                         c.rawSections.push_back(std::move(rs));
                     }
                     c.segs.push_back(std::move(s));
@@ -467,6 +562,7 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
             case 0x2: if (sz >= 24) { symOff = rd32(lc + 8); nsyms = rd32(lc + 12); strOff = rd32(lc + 16); strSize = rd32(lc + 20); } break;
             case 0x80000028: if (sz >= 24) { hasMain = true; entryOff = rd64(lc + 8); } break;
             case 0x5: return fail("LC_UNIXTHREAD images are not supported");
+            case 0x29: if (sz >= 16) { dicOff = rd32(lc + 8); dicSize = rd32(lc + 12); } break;
             case 0x2C: case 0x21: if (sz >= 20 && rd32(lc + 16) != 0) encrypted = true; break;
             case 0xC: case 0x80000018: case 0x8000001F: case 0x80000023: case 0x20:
                 if (sz >= 24) {
@@ -550,6 +646,37 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
         ok = runRebase(c, rb.data(), rb.size()) && runBind(c, bd.data(), bd.size(), false) && runBind(c, lz.data(), lz.size(), true);
     }
     if (!ok) return fail(c.error.empty() ? "fixups failed" : c.error);
+
+    // arm64e: rewrite PAuth instructions into plain equivalents (no pointer is ever signed).
+    if (c.arm64e) {
+        std::vector<uint8_t> dic;
+        std::vector<SkipRange> skip;
+        uint64_t textVm = 0;
+        bool haveText = false;
+        for (const auto& sg : c.segs)
+            if (sg.mapped && sg.fileOff == 0) { textVm = sg.vmAddr; haveText = true; break; }
+        if (dicSize && haveText && blob(dicOff, dicSize, dic)) {
+            for (size_t i = 0; i + 8 <= dic.size(); i += 8) skip.push_back({static_cast<size_t>(textVm + rd32(dic.data() + i)), rd16(dic.data() + i + 4)});  // absolute vmaddr
+        }
+        for (const auto& rs : c.rawSections) {
+            const bool code = (rs.flags & 0x80000400u) != 0;  // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+            if (!code || rs.size < 4 || rs.addr < lo || rs.addr - lo > span || rs.size > span - (rs.addr - lo)) continue;
+            std::vector<SkipRange> local;
+            for (const auto& k : skip)
+                if (k.offset + k.length > rs.addr && k.offset < rs.addr + rs.size) {
+                    const size_t from = k.offset > rs.addr ? static_cast<size_t>(k.offset - rs.addr) : 0;
+                    local.push_back({from, k.length});
+                }
+            const PacPatchStats ps = patchPacInstructions(c.mem + (rs.addr - lo), static_cast<size_t>(rs.size & ~3ull), local);
+            stats.pacPatched += ps.patched;
+            stats.pacUnpatchable += ps.unpatchable;
+            if (ps.unpatchable && stats.firstUnpatchable.empty()) stats.firstUnpatchable = rs.segment + "," + rs.name + "+0x" + hex64(ps.firstUnpatchable);
+        }
+        if (stats.pacUnpatchable) {
+            return fail("arm64e: " + std::to_string(stats.pacUnpatchable) + " pointer-authentication instruction(s) cannot be rewritten in place (first at " +
+                        stats.firstUnpatchable + ")");
+        }
+    }
 
     for (const auto& rs : c.rawSections) {
         if (rs.addr < lo || rs.addr - lo > span || rs.size > span - (rs.addr - lo)) continue;  // outside the mapping (e.g. PAGEZERO)

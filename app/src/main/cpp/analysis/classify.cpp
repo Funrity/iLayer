@@ -45,7 +45,7 @@ Classification classifyMachO(const MachOInfo& info, bool isSystemImage) {
         if (slice->platform == 7) c.blockers.push_back("iOS Simulator build (x86/arm64 simulator slice)");
     }
     if (slice->isArm64e()) {
-        c.notes.push_back("arm64e: uses pointer authentication; needs extra loader support");
+        c.notes.push_back("arm64e: pointer-authentication instructions are rewritten at load time (experimental, no PAC needed)");
     }
 
     bool objc = false, foundation = false, uikit = false, swiftui = false, swiftRuntime = false;

@@ -10,6 +10,8 @@
 #include "analysis/bytes.h"
 #include "analysis/macho_peek.h"
 #include "fixtures.h"
+#include "loader/pac_patch.h"
+#include "pac_vectors.h"
 #include "loader/libsystem_shim.h"
 #include "loader/run_archive.h"
 #include "loader/loader.h"
@@ -44,7 +46,7 @@ void testSelfTest() {
     const SelfTestResult r = runLoaderSelfTest();
     if (!r.allPassed) std::fputs(r.toText().c_str(), stderr);
     CHECK(r.allPassed);
-    CHECK(r.cases.size() == 6);
+    CHECK(r.cases.size() == 7);
     CHECK(r.toJson().find("\"allPassed\":true") != std::string::npos);
 }
 
@@ -57,10 +59,11 @@ void testErrors() {
     LibSystemShim shim;
     std::string err;
 
-    // arm64e must be refused up front.
+    // Marked arm64e, an image without PAuth instructions loads and nothing is rewritten.
     analysis::MachOSlice e = *info.preferred();
     e.cpuSubType = 2;
-    CHECK(!loadImage(src, e, shim, &err) && err.find("arm64e") != std::string::npos);
+    auto e64 = loadImage(src, e, shim, &err);
+    CHECK(e64 != nullptr && e64->stats().pacPatched == 0 && e64->stats().pacUnpatchable == 0);
 
     // 32-bit images are refused.
     analysis::MachOSlice w = *info.preferred();
@@ -226,7 +229,34 @@ void testRunFromArchive() {
     CHECK(runFromArchive(-1, "ipa", "x").find("\"ok\":false") != std::string::npos);
 }
 
+void testPacPatcher() {
+    // Every vector was assembled by llvm-mc on both sides (see fixtures/pac/gen_pac_vectors.py).
+    size_t bad = 0;
+    for (const auto& v : pacvec::kRewrites) {
+        uint32_t out = 0;
+        if (rewriteOnePacInstruction(v.from, &out) != 1 || out != v.to) {
+            ++bad;
+            std::fprintf(stderr, "pac rewrite mismatch: %s (got 0x%08x, want 0x%08x)\n", v.text, out, v.to);
+        }
+    }
+    CHECK(bad == 0);
+    for (uint32_t w : pacvec::kKeep) {
+        uint32_t out = 0;
+        CHECK(rewriteOnePacInstruction(w, &out) == 0);
+    }
+    for (uint32_t w : pacvec::kUnpatchable) {
+        uint32_t out = 0;
+        CHECK(rewriteOnePacInstruction(w, &out) == -1);
+    }
+    // Region patching honours data-in-code ranges and counts results.
+    uint32_t code[5] = {0xD65F0FFFu /*retab*/, 0xD65F0FFFu, 0xD503237Fu /*pacibsp*/, 0xD503201Fu /*nop*/, 0xDAC123E8u /*paciza x8*/};
+    const PacPatchStats st = patchPacInstructions(reinterpret_cast<uint8_t*>(code), sizeof(code), {{4, 4}});  // word 1 is data
+    CHECK(st.patched == 3 && st.unpatchable == 0);
+    CHECK(code[0] == 0xD65F03C0u && code[1] == 0xD65F0FFFu && code[2] == 0xD503201Fu && code[4] == 0xD503201Fu);
+}
+
 int main() {
+    testPacPatcher();
     testRunFromArchive();
     testFoundationNative();
     testObjcRegistration();
