@@ -14,13 +14,17 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -34,6 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -55,6 +60,7 @@ import com.ilayer.Candidate
 import com.ilayer.Finding
 import com.ilayer.ImportStat
 import com.ilayer.MachODetail
+import com.ilayer.RunUiState
 import com.ilayer.Severity
 import com.ilayer.ui.theme.MonospaceStyle
 import com.ilayer.ui.theme.StatusBusy
@@ -65,7 +71,31 @@ import com.ilayer.ui.theme.StatusIdle
 @Composable
 fun AnalyzeScreen(viewModel: AnalysisViewModel, onBack: () -> Unit) {
     val state by viewModel.state.collectAsState()
+    val runState by viewModel.run.collectAsState()
     val context = LocalContext.current
+
+    when (val r = runState) {
+        RunUiState.Idle -> {}
+        is RunUiState.Running -> AlertDialog(
+            onDismissRequest = {},
+            confirmButton = {},
+            title = { Text("Running ${r.title}") },
+            text = { Text("Loading and running main() (30 s limit)...") },
+        )
+        is RunUiState.Done -> AlertDialog(
+            onDismissRequest = viewModel::dismissRun,
+            confirmButton = { TextButton(onClick = viewModel::dismissRun) { Text("Close") } },
+            dismissButton = { TextButton(onClick = { copyToClipboard(context, r.text) }) { Text("Copy") } },
+            title = { Text(if (r.ok) "Finished: ${r.title}" else "Stopped: ${r.title}") },
+            text = {
+                Text(
+                    r.text,
+                    style = MonospaceStyle,
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                )
+            },
+        )
+    }
 
     // IPA and IPSW have no registered MIME type, so allow any file.
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -117,6 +147,7 @@ fun AnalyzeScreen(viewModel: AnalysisViewModel, onBack: () -> Unit) {
                     is AnalysisUiState.Done -> ReportView(
                         fileName = s.fileName,
                         report = s.report,
+                        onRun = viewModel::runCandidate,
                         onPickAnother = { picker.launch(arrayOf("*/*")) },
                         onCopy = { copyToClipboard(context, s.report.rawJson) },
                     )
@@ -190,6 +221,7 @@ private fun MessageCard(title: String, body: String, error: Boolean = false) {
 private fun ReportView(
     fileName: String,
     report: AnalysisReport,
+    onRun: (Candidate) -> Unit,
     onPickAnother: () -> Unit,
     onCopy: () -> Unit,
 ) {
@@ -233,13 +265,13 @@ private fun ReportView(
             item {
                 SectionTitle("What could be launched")
                 Text(
-                    "Nothing can be launched yet. These are the programs found, best first, with the " +
-                        "roadmap stage each one needs.",
+                    "These are the programs found, best first. \"Try to run\" loads the program and runs main(); " +
+                        "most apps stop at the first missing UIKit function, and the result names it.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            items(report.candidates) { CandidateCard(it) }
+            items(report.candidates) { CandidateCard(it, onRun = { c -> onRun(c) }) }
         }
 
         if (report.importStats.isNotEmpty()) {
@@ -310,7 +342,7 @@ private fun FindingCard(finding: Finding) {
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun CandidateCard(c: Candidate) {
+private fun CandidateCard(c: Candidate, onRun: (Candidate) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -336,6 +368,7 @@ private fun CandidateCard(c: Candidate) {
             }
             c.blockers.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = StatusError) }
             c.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            Button(onClick = { onRun(c) }, modifier = Modifier.fillMaxWidth()) { Text("Try to run") }
             val detail = c.detail
             if (detail != null) {
                 Text(

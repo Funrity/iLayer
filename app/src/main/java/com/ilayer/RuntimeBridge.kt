@@ -69,6 +69,12 @@ object RuntimeBridge {
      */
     fun runLoaderSelfTest(): String = guarded("") { nativeRunLoaderSelfTest().orEmpty() }
 
+    /**
+     * Extracts a program from an IPA/IPSW (native code owns and closes [fd]), loads it and
+     * runs main(). Blocking. Returns JSON {ok, started, text}, or "" on failure.
+     */
+    fun runProgram(fd: Int, kind: String, path: String): String = guarded("") { nativeRunProgram(fd, kind, path).orEmpty() }
+
     private inline fun <T> guarded(fallback: T, block: () -> T): T {
         if (!isLoaded) return fallback
         return try {
@@ -101,4 +107,6 @@ object RuntimeBridge {
     @JvmStatic private external fun nativeCancelAnalysis()
 
     @JvmStatic private external fun nativeRunLoaderSelfTest(): String?
+
+    @JvmStatic private external fun nativeRunProgram(fd: Int, kind: String, path: String): String?
 }

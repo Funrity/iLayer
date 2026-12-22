@@ -206,8 +206,7 @@ void analyzeIpa(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx) 
     if (cls.blockers.empty()) {
         r.info("The main executable is a valid, unencrypted arm64 Mach-O image. " + cls.requirement + ".");
     }
-    r.warn("Stage 1 only analyzes files. iLayer cannot run this app yet: the Mach-O loader, Objective-C runtime and "
-           "UIKit are not implemented.");
+    r.warn("iLayer can load and run only simple programs so far (Foundation and libSystem are provided, UIKit is not). Use \"Try to run\" to see what this app needs.");
     r.candidates.push_back(std::move(cand));
 }
 

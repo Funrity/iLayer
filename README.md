@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.6.0 — Stage 5: Foundation subset (self-test)**
+**Version 0.6.1 — Stage 5: Foundation subset + "Try to run" for analyzed programs**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

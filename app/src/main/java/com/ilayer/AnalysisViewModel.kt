@@ -30,6 +30,14 @@ sealed interface AnalysisUiState {
     data class Failed(val message: String) : AnalysisUiState
 }
 
+sealed interface RunUiState {
+    data object Idle : RunUiState
+
+    data class Running(val title: String) : RunUiState
+
+    data class Done(val title: String, val ok: Boolean, val text: String) : RunUiState
+}
+
 /**
  * Runs the native IPA/IPSW analysis. The file is handed to native code as a
  * detached file descriptor (native code closes it), so multi-gigabyte
@@ -41,6 +49,47 @@ class AnalysisViewModel(application: Application) : AndroidViewModel(application
     val state: StateFlow<AnalysisUiState> = _state.asStateFlow()
 
     private var job: Job? = null
+    private var currentUri: Uri? = null
+    private var currentKind: String = ""
+
+    private val _run = MutableStateFlow<RunUiState>(RunUiState.Idle)
+    val run: StateFlow<RunUiState> = _run.asStateFlow()
+
+    /** Tries to load and run a program found by the analysis (the file is reopened from its Uri). */
+    fun runCandidate(candidate: Candidate) {
+        val uri = currentUri
+        if (uri == null || _run.value is RunUiState.Running) return
+        _run.value = RunUiState.Running(candidate.title)
+        viewModelScope.launch {
+            val resolver = getApplication<Application>().contentResolver
+            val fd = withContext(Dispatchers.IO) {
+                try {
+                    resolver.openFileDescriptor(uri, "r")?.detachFd()
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            if (fd == null) {
+                _run.value = RunUiState.Done(candidate.title, false, "Cannot reopen the selected file.")
+                return@launch
+            }
+            val json = withContext(Dispatchers.Default) { RuntimeBridge.runProgram(fd, currentKind, candidate.path) }
+            _run.value = if (json.isEmpty()) {
+                RunUiState.Done(candidate.title, false, RuntimeBridge.lastError ?: "The native run did not return a result.")
+            } else {
+                try {
+                    val o = org.json.JSONObject(json)
+                    RunUiState.Done(candidate.title, o.optBoolean("ok"), o.optString("text"))
+                } catch (e: Exception) {
+                    RunUiState.Done(candidate.title, false, "Unreadable result: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun dismissRun() {
+        if (_run.value !is RunUiState.Running) _run.value = RunUiState.Idle
+    }
 
     fun start(uri: Uri) {
         if (_state.value is AnalysisUiState.Running) return
@@ -88,7 +137,10 @@ class AnalysisViewModel(application: Application) : AndroidViewModel(application
                 AnalysisUiState.Failed(RuntimeBridge.lastError ?: "The analysis did not return a result.")
             } else {
                 try {
-                    AnalysisUiState.Done(name, ReportParser.parse(json))
+                    val report = ReportParser.parse(json)
+                    currentUri = uri
+                    currentKind = report.kind
+                    AnalysisUiState.Done(name, report)
                 } catch (e: Exception) {
                     AnalysisUiState.Failed("The analysis result could not be read: ${e.message}")
                 }

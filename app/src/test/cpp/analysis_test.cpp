@@ -588,7 +588,7 @@ void testIpaAnalysis() {
             CHECK(c.dylibCount == 4);
         }
         CHECK(!hasFinding(r, Severity::Blocker, ""));
-        CHECK(hasFinding(r, Severity::Warning, "cannot run this app yet"));
+        CHECK(hasFinding(r, Severity::Warning, "Try to run"));
         bool arch = false, fw = false;
         for (const auto& f : r.facts) {
             if (f.label == "Architectures" && contains(f.value, "armv7") && contains(f.value, "arm64") && contains(f.value, "universal")) arch = true;

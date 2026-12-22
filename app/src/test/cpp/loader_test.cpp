@@ -1,12 +1,17 @@
 // Host test for the Stage 3 loader. On x86 hosts the images are only mapped and
 // their fixups verified; on ARM64 Linux hosts (CI arm runner, device) the
 // programs are executed as well.
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstring>
 
 #include "analysis/bytes.h"
 #include "analysis/macho_peek.h"
+#include "fixtures.h"
 #include "loader/libsystem_shim.h"
+#include "loader/run_archive.h"
 #include "loader/loader.h"
 #include "loader/runner.h"
 #include "loader/selftest.h"
@@ -196,7 +201,33 @@ void testFoundationNative() {
     CHECK(utf8(msgSend(msgSend(clsSend("NSArray", "array"), "description"), "self")) == "(\n)");
 }
 
+void testRunFromArchive() {
+    const std::vector<uint8_t> exe(fixtures::k_foundation, fixtures::k_foundation + sizeof(fixtures::k_foundation));
+    const auto zip = fx::buildZip({{"Payload/T.app/T", exe, false}});
+    char tmpl[] = "/tmp/ilayer_run_XXXXXX";
+    const int tfd = mkstemp(tmpl);
+    CHECK(tfd >= 0);
+    if (tfd < 0) return;
+    CHECK(write(tfd, zip.data(), zip.size()) == static_cast<ssize_t>(zip.size()));
+    close(tfd);
+    const int fd = open(tmpl, O_RDONLY);
+    const std::string json = runFromArchive(fd, "ipa", "Payload/T.app/T");  // owns and closes fd
+    unlink(tmpl);
+    CHECK(json.find("Objective-C: 1 classes") != std::string::npos);
+    CHECK(json.find("Missing imports: 0") != std::string::npos);
+    if (canExecuteGuestCode()) {
+        CHECK(json.find("\"ok\":true") != std::string::npos && json.find("main returned 42") != std::string::npos);
+        CHECK(json.find("foundation ok") != std::string::npos);
+        CHECK(json.find("NSLog line 5 ok") != std::string::npos);
+    } else {
+        CHECK(json.find("cannot execute ARM64") != std::string::npos);
+    }
+    // errors
+    CHECK(runFromArchive(-1, "ipa", "x").find("\"ok\":false") != std::string::npos);
+}
+
 int main() {
+    testRunFromArchive();
     testFoundationNative();
     testObjcRegistration();
     testSelfTest();

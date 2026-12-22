@@ -26,6 +26,7 @@
 #include <string>
 
 #include "analysis/session.h"
+#include "loader/run_archive.h"
 #include "loader/selftest.h"
 #include "logger.h"
 #include "runtime.h"
@@ -166,6 +167,24 @@ Java_com_ilayer_RuntimeBridge_nativeCancelAnalysis(JNIEnv* /*env*/, jclass /*cla
 JNIEXPORT jstring JNICALL
 Java_com_ilayer_RuntimeBridge_nativeRunLoaderSelfTest(JNIEnv* env, jclass /*clazz*/) {
     return stringResult(env, "runLoaderSelfTest", [] { return ilayer::loader::runLoaderSelfTest().toJson(); });
+}
+
+// Extracts a program from an IPA / IPSW (fd is owned by native code) and runs it.
+JNIEXPORT jstring JNICALL
+Java_com_ilayer_RuntimeBridge_nativeRunProgram(JNIEnv* env, jclass /*clazz*/, jint fd, jstring kind, jstring path) {
+    auto get = [env](jstring s) {
+        std::string out;
+        if (s != nullptr) {
+            const char* chars = env->GetStringUTFChars(s, nullptr);
+            if (chars != nullptr) {
+                out = chars;
+                env->ReleaseStringUTFChars(s, chars);
+            }
+        }
+        return out;
+    };
+    const std::string k = get(kind), p = get(path);
+    return stringResult(env, "runProgram", [fd, &k, &p] { return ilayer::loader::runFromArchive(fd, k, p); });
 }
 
 }  // extern "C"

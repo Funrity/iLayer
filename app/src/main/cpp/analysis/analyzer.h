@@ -19,6 +19,10 @@ AnalysisReport analyzeFile(SourcePtr source, const std::string& displayName, Ana
 void analyzeIpa(const ZipArchive& zip, AnalysisReport& report, AnalysisContext& ctx);
 void analyzeIpsw(const ZipArchive& zip, AnalysisReport& report, AnalysisContext& ctx);
 
+// Reads one file (an absolute path inside the root filesystem) out of an IPSW.
+// Used to run a program found by the analysis. Read-only; never decrypts anything.
+bool readIpswFile(const ZipArchive& zip, const std::string& path, std::vector<uint8_t>& out, uint64_t maxBytes, std::string* error);
+
 std::string humanSize(uint64_t bytes);
 
 }  // namespace ilayer::analysis

@@ -1,0 +1,101 @@
+#include "run_archive.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+
+#include "../analysis/analyzer.h"
+#include "../analysis/bytes.h"
+#include "../analysis/macho_peek.h"
+#include "../analysis/report.h"
+#include "../objc/objc_runtime.h"
+#include "libsystem_shim.h"
+#include "loader.h"
+#include "runner.h"
+
+namespace ilayer::loader {
+
+namespace {
+
+std::string result(bool ok, bool started, const std::string& text) {
+    return std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"started\":" + (started ? "true" : "false") + ",\"text\":\"" +
+           analysis::jsonEscape(text) + "\"}";
+}
+
+constexpr uint64_t kMaxExecutable = 256ull << 20;
+
+}  // namespace
+
+std::string runFromArchive(int fd, const std::string& kind, const std::string& path) {
+    using namespace analysis;
+    std::string text = "Program: " + path + "\n";
+    std::string error;
+    auto source = FdSource::adopt(fd, &error);
+    if (!source) return result(false, false, text + "Cannot open the file: " + error);
+    auto zip = ZipArchive::open(source, &error);
+    if (!zip) return result(false, false, text + "Cannot open the archive: " + error);
+
+    std::vector<uint8_t> bytes;
+    if (kind == "ipa") {
+        const ZipEntry* e = zip->find(path);
+        if (!e) return result(false, false, text + "The executable is not in the archive.");
+        if (!zip->readAll(*e, bytes, kMaxExecutable, &error)) return result(false, false, text + "Cannot read the executable: " + error);
+    } else if (kind == "ipsw") {
+        if (!readIpswFile(*zip, path, bytes, kMaxExecutable, &error)) return result(false, false, text + error);
+    } else {
+        return result(false, false, text + "Unknown archive kind '" + kind + "'.");
+    }
+    text += "Executable size: " + humanSize(bytes.size()) + "\n";
+
+    MemorySource src(std::move(bytes));
+    const MachOInfo info = peekMachO(src);
+    if (!info.valid) return result(false, false, text + "Not a readable Mach-O file: " + info.error);
+    const MachOSlice* slice = info.preferred();
+    if (!slice) return result(false, false, text + "The file has no arm64 slice.");
+    text += std::string("Slice: ") + cpuName(slice->cpuType, slice->cpuSubType) + "\n";
+
+    LibSystemShim libsys;
+    objc::ObjcShim objcShim;
+    objc::CompositeResolver resolver({&libsys, &objcShim});
+    objc::ImageSummary sum;
+    auto img = loadImage(src, *slice, resolver, &error, [&](LoadedImage& li, std::string& e) { return objc::registerImage(li, &sum, &e); });
+    if (!img) return result(false, false, text + "The loader refused the program: " + error);
+
+    const LoadStats& st = img->stats();
+    text += "Loaded: " + std::to_string(st.segments) + " segments, " + std::to_string(st.rebases) + " rebases, " + std::to_string(st.binds + st.lazyBinds) +
+            " binds (" + (st.chained ? "chained fixups" : "classic dyld info") + ")\n";
+    text += "Objective-C: " + std::to_string(sum.classes) + " classes, " + std::to_string(sum.categories) + " categories, " +
+            std::to_string(sum.selectorRefs) + " selector refs, " + std::to_string(sum.loadMethods) + " +load\n";
+    for (const auto& w : sum.warnings) text += "  note: " + w + "\n";
+    if (!img->dylibs().empty()) {
+        text += "Linked libraries: " + std::to_string(img->dylibs().size()) + " (only libSystem, libobjc and Foundation symbols are provided)\n";
+    }
+
+    const auto& un = img->unresolved();
+    text += "Missing imports: " + std::to_string(un.size()) + "\n";
+    size_t shown = 0;
+    for (const auto& u : un) {
+        if (shown++ == 60) {
+            text += "  ... and " + std::to_string(un.size() - 60) + " more\n";
+            break;
+        }
+        const size_t slash = u.library.rfind('/');
+        text += "  " + u.symbol + "  (" + (slash == std::string::npos ? u.library : u.library.substr(slash + 1)) + ")\n";
+    }
+
+    if (!img->hasMain()) return result(false, false, text + "\nThe program has no main(): nothing to run.");
+    if (!canExecuteGuestCode()) return result(false, false, text + "\nThis device cannot execute ARM64 code natively here.");
+
+    text += "\n--- running main() (30 s limit) ---\n";
+    const RunResult r = runMain(*img, {path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1)});
+    if (!r.started) return result(false, false, text + "Could not start: " + r.error);
+    if (!r.output.empty()) text += "Output:\n" + r.output + (r.output.back() == '\n' ? "" : "\n");
+    if (r.crashed) {
+        text += "Crashed: " + r.crash + "\n";
+        return result(false, true, text);
+    }
+    text += "main returned " + std::to_string(r.exitCode) + "\n";
+    return result(true, true, text);
+}
+
+}  // namespace ilayer::loader

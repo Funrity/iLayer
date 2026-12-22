@@ -493,7 +493,44 @@ void analyzeIpsw(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx)
         r.candidates.resize(kMaxCandidatesReported);
     }
 
-    r.warn("Stage 1 only analyzes the firmware. iLayer cannot run any of these apps yet; the list shows which stage each one needs.");
+    r.warn("Most system apps are tiny stubs whose real code lives in the dyld shared cache, and arm64e (A12+) apps need pointer authentication, so they will not run yet. \"Try to run\" shows what each one needs.");
+}
+
+bool readIpswFile(const ZipArchive& zip, const std::string& filePath, std::vector<uint8_t>& out, uint64_t maxBytes, std::string* error) {
+    std::string err;
+    auto fail = [&](const std::string& m) {
+        if (error) *error = m;
+        return false;
+    };
+    Plist manifest;
+    if (const ZipEntry* e = zip.find("BuildManifest.plist")) {
+        std::vector<uint8_t> data;
+        if (zip.readAll(*e, data, kMaxPlistBytes, &err)) parsePlist(data.data(), data.size(), manifest, &err);
+    }
+    const std::string rootfsName = rootfsEntryName(manifest, zip);
+    if (rootfsName.empty()) return fail("no root filesystem image in the IPSW");
+    const ZipEntry* rootfs = zip.find(rootfsName);
+    if (!rootfs || rootfs->method != 0) return fail("the root filesystem image is compressed inside the IPSW");
+    SourcePtr dmgFile = zip.storedData(*rootfs, &err);
+    if (!dmgFile) return fail("cannot access the root filesystem image: " + err);
+    auto dmg = DmgImage::open(dmgFile, &err);
+    if (!dmg) return fail("the root filesystem image is not readable: " + err);
+    const auto partitions = findPartitions(*dmg, &err);
+    const Partition* apfsPart = nullptr;
+    for (const auto& p : partitions) {
+        if (p.kind == PartitionKind::Apfs) {
+            apfsPart = &p;
+            break;
+        }
+    }
+    if (!apfsPart) return fail("no APFS partition in the disk image");
+    auto part = std::make_shared<SliceSource>(dmg, apfsPart->firstByte, apfsPart->byteLength);
+    auto vol = ApfsVolume::open(part, &err);
+    if (!vol) return fail("cannot open the APFS filesystem: " + err);
+    const auto id = vol->resolve(filePath);
+    if (!id) return fail("'" + filePath + "' was not found in the filesystem");
+    if (!vol->readFile(*id, out, maxBytes, &err)) return fail("cannot read '" + filePath + "': " + err);
+    return true;
 }
 
 }  // namespace ilayer::analysis
