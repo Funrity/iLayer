@@ -181,7 +181,7 @@ SelfTestResult runLoaderSelfTest() {
         const unsigned long hw = getauxval(AT_HWCAP);
         const bool pac = (hw & (1ul << 30)) != 0;  // HWCAP_PACA
         r.hostInfo = std::string("ARM64 CPU, pointer authentication (PAC): ") + (pac ? "available" : "NOT available") +
-                     (pac ? "" : " - arm64e iOS binaries cannot run natively on this device");
+                     (pac ? " (not needed: arm64e code is rewritten to plain ARM64)" : " - arm64e iOS binaries run with their PAuth instructions rewritten");
     }
 #else
     r.hostInfo = "host is not ARM64";
