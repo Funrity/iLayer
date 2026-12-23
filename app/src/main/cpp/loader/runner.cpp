@@ -23,9 +23,11 @@ namespace ilayer::loader {
 
 namespace {
 std::atomic<bool> g_interactive{false};
+std::atomic<bool> g_lenient{false};
 }
 void setGuestInteractive(bool on) { g_interactive.store(on); }
 bool guestInteractive() { return g_interactive.load(); }
+void setLenientMissingCalls(bool on) { g_lenient.store(on); }
 
 #if ILAYER_CAN_EXECUTE
 
@@ -40,6 +42,9 @@ struct GuestCtx {
     std::string crash;
     std::string output;
     std::vector<std::string> args;
+    std::vector<std::string> missing;  // unresolved imports called in lenient mode (name -> count in `missingCounts`)
+    std::vector<int> missingCounts;
+    int lenientCalls = 0;
     bool done = false;
 };
 
@@ -73,6 +78,20 @@ void onSignal(int sig, siginfo_t* info, void* ucv) {
                   static_cast<unsigned long long>(addr), static_cast<unsigned long long>(pc), static_cast<unsigned long long>(lr));
     std::string msg = buf;
     std::string why = ctx->image->describeAddress(pc);
+    if (g_lenient.load() && sig == SIGSEGV && pc == addr && why.rfind("unresolved import ", 0) == 0 && ctx->lenientCalls < 20000) {
+        std::string name = why.substr(18);
+        const size_t sp = name.find(" (");
+        if (sp != std::string::npos) name.resize(sp);
+        size_t i = 0;
+        while (i < ctx->missing.size() && ctx->missing[i] != name) ++i;
+        if (i == ctx->missing.size()) { ctx->missing.push_back(name); ctx->missingCounts.push_back(0); }
+        ++ctx->missingCounts[i];
+        ++ctx->lenientCalls;
+        ucontext_t* wuc = static_cast<ucontext_t*>(ucv);  // behave like a function that returned 0
+        wuc->uc_mcontext.regs[0] = 0;
+        wuc->uc_mcontext.pc = wuc->uc_mcontext.regs[30];
+        return;
+    }
     if (why.empty() || why.rfind("image+", 0) == 0) {
         const std::string w2 = ctx->image->describeAddress(addr);
         if (!w2.empty() && (why.empty() || w2.rfind("unresolved", 0) == 0)) why = w2;
@@ -149,6 +168,9 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
     GuestCtx& ctx = *new GuestCtx();
     ctx.image = &image;
     ctx.args = args.empty() ? std::vector<std::string>{"guest"} : args;
+    auto fillMissing = [&](RunResult& rr) {
+        for (size_t i = 0; i < ctx.missing.size(); ++i) rr.missingCalls.push_back(ctx.missing[i] + " x" + std::to_string(ctx.missingCounts[i]));
+    };
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -173,6 +195,7 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
         pthread_detach(th);
         r.crashed = true;
         r.crash = "the program did not finish within 30 seconds (hang or deadlock)";
+        fillMissing(r);
         r.output = ctx.output;  // best effort snapshot; the context is leaked on purpose
         return r;
     }
@@ -181,6 +204,7 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
     r.exitCode = ctx.exitCode;
     r.crashed = ctx.crashed;
     r.crash = ctx.crash;
+    fillMissing(r);
     r.output = ctx.output;
     delete &ctx;
     return r;

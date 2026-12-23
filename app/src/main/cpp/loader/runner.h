@@ -17,10 +17,14 @@ struct RunResult {
     std::string crash;       // e.g. "SIGSEGV at 0x...: unresolved import _foo"
     std::string output;      // everything the program wrote to stdout / stderr
     std::string error;
+    std::vector<std::string> missingCalls;  // lenient mode: unresolved imports the program called (each returned 0)
 };
 
 // True when this build can execute ARM64 code (ARM64 Linux / Android hosts).
 bool canExecuteGuestCode();
+
+// Lenient mode: a call to an unresolved import returns 0 (and is recorded) instead of crashing.
+void setLenientMissingCalls(bool on);
 
 // Calls main(argc, argv, envp, apple) of `image`. Blocks until it finishes.
 RunResult runMain(LoadedImage& image, const std::vector<std::string>& args);

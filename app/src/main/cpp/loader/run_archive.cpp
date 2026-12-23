@@ -106,10 +106,16 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
 
     text += "\n--- running main() (30 s limit; a UIKit app keeps running until stopped) ---\n";
     ui::hostReset();
+    setLenientMissingCalls(true);  // an app run for exploration: missing functions return 0 and are listed
     const RunResult r = runMain(*img, {path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1)});
+    setLenientMissingCalls(false);
     ui::hostReset();
     if (!r.started) return result(false, false, text + "Could not start: " + r.error);
     if (!r.output.empty()) text += "Output:\n" + r.output + (r.output.back() == '\n' ? "" : "\n");
+    if (!r.missingCalls.empty()) {
+        text += "Called functions that are not implemented (each returned 0): " + std::to_string(r.missingCalls.size()) + "\n";
+        for (size_t i = 0; i < r.missingCalls.size() && i < 60; ++i) text += "  " + r.missingCalls[i] + "\n";
+    }
     if (r.crashed) {
         text += "Crashed: " + r.crash + "\n";
         return result(false, true, text);

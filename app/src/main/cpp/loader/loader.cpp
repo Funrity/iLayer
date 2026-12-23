@@ -56,6 +56,7 @@ struct Ctx {
     std::vector<UnresolvedImport>* unresolved = nullptr;
     uintptr_t trapBase = 0;
     uintptr_t zeroBase = 0;
+    size_t zeroSlots = 0;
     bool zeroData = false;  // set while binding a classic non-lazy stream: unknown symbols are most likely data
     LoadStats* stats = nullptr;
     std::map<std::string, void*> resolvedCache;
@@ -99,8 +100,10 @@ struct Ctx {
         if (zeroData && zeroBase) {
             auto z = traps.find(key);
             if (z == traps.end()) {
-                z = traps.emplace(key, zeroBase).first;
-                unresolved->push_back({lib, sym, zeroBase, true});
+                if (zeroSlots >= 256) return fail("too many unresolved data imports");
+                const uintptr_t slot = zeroBase + 16 * zeroSlots++;  // one slot per symbol so a stray call can be named
+                z = traps.emplace(key, slot).first;
+                unresolved->push_back({lib, sym, slot, true});
                 ++stats->unresolvedImports;
             }
             *out = z->second;
@@ -305,6 +308,13 @@ bool runBind(Ctx& c, const uint8_t* data, size_t size, bool lazy) {
         if (!segAddress(c, seg, off, &addr)) return false;
         if (type != 1) return c.fail("unsupported bind type");
         if (ordinal == 0 && sym.empty()) return c.fail("bind without a symbol");
+        if (!lazy) {
+            // arm64e call stubs go through __auth_got: those pointers are functions, never data
+            const uint64_t vm = addr - reinterpret_cast<uintptr_t>(c.mem) + c.lowAddr;
+            bool fn = false;
+            for (const auto& rs : c.rawSections) if (rs.name == "__auth_got" && vm >= rs.addr && vm - rs.addr < rs.size) fn = true;
+            c.zeroData = !fn;
+        }
         if (!c.importAddress(ordinal, sym, weakImport, &target)) return false;
         if (threaded) {
             if (table.size() >= (1u << 20)) return c.fail("threaded bind ordinal table is too large");
@@ -497,6 +507,11 @@ std::string LoadedImage::describeAddress(uintptr_t addr) const {
         const size_t i = (addr - trapBase_) / kTrapStride;
         if (i < unresolved_.size()) return "unresolved import " + unresolved_[i].symbol +
                                            (unresolved_[i].library.empty() ? "" : " (" + unresolved_[i].library + ")");
+    }
+    if (zeroBase_ && addr >= zeroBase_ && addr < zeroBase_ + 4096) {
+        for (const auto& u : unresolved_)
+            if (u.dataZero && addr >= u.trapAddress && addr < u.trapAddress + 16)
+                return "data import " + u.symbol + " (" + u.library + ") was used as code";
     }
     if (addr >= base_ && addr < base_ + span_) {
         char buf[48];
