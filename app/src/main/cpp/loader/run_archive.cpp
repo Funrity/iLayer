@@ -1,5 +1,7 @@
 #include "run_archive.h"
 
+#include "../ui/ui_host.h"
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -86,8 +88,10 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
     if (!img->hasMain()) return result(false, false, text + "\nThe program has no main(): nothing to run.");
     if (!canExecuteGuestCode()) return result(false, false, text + "\nThis device cannot execute ARM64 code natively here.");
 
-    text += "\n--- running main() (30 s limit) ---\n";
+    text += "\n--- running main() (30 s limit; a UIKit app keeps running until stopped) ---\n";
+    ui::hostReset();
     const RunResult r = runMain(*img, {path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1)});
+    ui::hostReset();
     if (!r.started) return result(false, false, text + "Could not start: " + r.error);
     if (!r.output.empty()) text += "Output:\n" + r.output + (r.output.back() == '\n' ? "" : "\n");
     if (r.crashed) {

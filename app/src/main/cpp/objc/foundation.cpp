@@ -994,6 +994,8 @@ void* P(F f) { return reinterpret_cast<void*>(f); }
 }  // namespace
 
 void initFoundation() {
+    struct UIInit { ~UIInit() { initUIKit(); } };  // after every Foundation class below exists
+    UIInit uiInit;
     Class nso = lookUpClass("NSObject");
     addNativeMethod(nso, "description", P(nso_description));
     addNativeMethod(nso, "debugDescription", P(nso_description));
@@ -1088,6 +1090,7 @@ void initFoundation() {
     addNativeMethod(a, "objectAtIndex:", P(arr_objectAtIndex));
     addNativeMethod(a, "objectAtIndexedSubscript:", P(arr_objectAtIndex));
     addNativeMethod(a, "firstObject", P(arr_firstObject));
+    addNativeMethod(a, "anyObject", P(arr_firstObject));
     addNativeMethod(a, "lastObject", P(arr_lastObject));
     addNativeMethod(a, "indexOfObject:", P(arr_indexOfObject));
     addNativeMethod(a, "containsObject:", P(arr_containsObject));
@@ -1158,7 +1161,13 @@ void initFoundation() {
     gNull = allocInstance(gNSNull);
 }
 
+std::string nsStringValue(void* str) { return sv(str); }
+void* nsStringMake(const std::string& utf8) { return retStr(utf8); }
+bool nsIsString(void* obj) { return isStr(obj); }
+void* nsArrayMake(const std::vector<void*>& items) { return arrFromVector(items); }
+
 void* foundationResolve(const std::string& symbol) {
+    if (void* u = uikitResolve(symbol)) return u;
     if (symbol == "___CFConstantStringClassReference") return gNSConstantString;
     if (symbol == "__NSConcreteStackBlock") return gStackBlock;
     if (symbol == "__NSConcreteGlobalBlock") return gGlobalBlock;

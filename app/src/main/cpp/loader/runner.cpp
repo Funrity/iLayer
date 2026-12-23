@@ -1,6 +1,7 @@
 #include "runner.h"
 
 #include <cstdlib>
+#include <atomic>
 #include <mutex>
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
@@ -19,6 +20,12 @@
 #endif
 
 namespace ilayer::loader {
+
+namespace {
+std::atomic<bool> g_interactive{false};
+}
+void setGuestInteractive(bool on) { g_interactive.store(on); }
+bool guestInteractive() { return g_interactive.load(); }
 
 #if ILAYER_CAN_EXECUTE
 
@@ -156,10 +163,12 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
     r.started = true;
     // Watchdog: a guest that never returns (deadlock, infinite loop) must not freeze the caller.
     bool finished = false;
-    for (int i = 0; i < 30 * 200; ++i) {  // 30 s
+    for (int i = 0; i < 30 * 200; ++i) {  // 30 s without being interactive
         if (__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE)) { finished = true; break; }
+        if (g_interactive.load()) i = 0;
         usleep(5000);
     }
+    g_interactive.store(false);
     if (!finished) {
         pthread_detach(th);
         r.crashed = true;

@@ -55,12 +55,26 @@ class AnalysisViewModel(application: Application) : AndroidViewModel(application
     private val _run = MutableStateFlow<RunUiState>(RunUiState.Idle)
     val run: StateFlow<RunUiState> = _run.asStateFlow()
 
+    private val _uiActive = MutableStateFlow(false)
+
+    /** True while the running program shows a UIKit screen. */
+    val uiActive: StateFlow<Boolean> = _uiActive.asStateFlow()
+
     /** Tries to load and run a program found by the analysis (the file is reopened from its Uri). */
-    fun runCandidate(candidate: Candidate) {
+    fun runCandidate(candidate: Candidate, screenWidthPx: Int, screenHeightPx: Int) {
         val uri = currentUri
         if (uri == null || _run.value is RunUiState.Running) return
         _run.value = RunUiState.Running(candidate.title)
+        RuntimeBridge.uiSetScreen(screenWidthPx, screenHeightPx)
         viewModelScope.launch {
+            // Show the screen as soon as the program enters UIApplicationMain.
+            launch {
+                while (isActive && _run.value is RunUiState.Running) {
+                    _uiActive.value = RuntimeBridge.uiRunning()
+                    delay(100)
+                }
+                _uiActive.value = false
+            }
             val resolver = getApplication<Application>().contentResolver
             val fd = withContext(Dispatchers.IO) {
                 try {

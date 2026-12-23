@@ -7,8 +7,8 @@
 // plain heap blocks whose first word is the isa pointer.
 //
 // Not supported: arm64e, dynamic class creation, weak references, exceptions,
-// associated objects, ivar sliding for classes whose superclass changed size,
-// Swift classes.
+// associated objects, Swift classes. Classes whose superclass changed size get their
+// ivars slid (see registerImage).
 #pragma once
 
 #include <cstddef>

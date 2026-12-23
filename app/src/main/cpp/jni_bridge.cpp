@@ -22,11 +22,14 @@
 
 #include <jni.h>
 
+#include <cstdint>
 #include <exception>
 #include <string>
+#include <vector>
 
 #include "analysis/session.h"
 #include "loader/run_archive.h"
+#include "ui/ui_host.h"
 #include "loader/selftest.h"
 #include "logger.h"
 #include "runtime.h"
@@ -185,6 +188,44 @@ Java_com_ilayer_RuntimeBridge_nativeRunProgram(JNIEnv* env, jclass /*clazz*/, ji
     };
     const std::string k = get(kind), p = get(path);
     return stringResult(env, "runProgram", [fd, &k, &p] { return ilayer::loader::runFromArchive(fd, k, p); });
+}
+
+// ---- Stage 6: the screen of a running UIKit program ----
+
+JNIEXPORT void JNICALL
+Java_com_ilayer_RuntimeBridge_nativeUiSetScreen(JNIEnv* /*env*/, jclass /*clazz*/, jint widthPx, jint heightPx) {
+    ilayer::ui::setScreenPixels(widthPx, heightPx);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ilayer_RuntimeBridge_nativeUiRunning(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return ilayer::ui::isRunning() ? JNI_TRUE : JNI_FALSE;
+}
+
+// Returns null when there is no frame newer than afterSeq; otherwise 8 bytes (little endian sequence
+// number) followed by the display list.
+JNIEXPORT jbyteArray JNICALL
+Java_com_ilayer_RuntimeBridge_nativeUiFrame(JNIEnv* env, jclass /*clazz*/, jlong afterSeq) {
+    std::vector<uint8_t> frame;
+    uint64_t seq = 0;
+    if (!ilayer::ui::copyFrame(static_cast<uint64_t>(afterSeq), &frame, &seq)) return nullptr;
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(frame.size() + 8));
+    if (out == nullptr) return nullptr;
+    uint8_t head[8];
+    for (int i = 0; i < 8; ++i) head[i] = static_cast<uint8_t>(seq >> (8 * i));
+    env->SetByteArrayRegion(out, 0, 8, reinterpret_cast<const jbyte*>(head));
+    env->SetByteArrayRegion(out, 8, static_cast<jsize>(frame.size()), reinterpret_cast<const jbyte*>(frame.data()));
+    return out;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ilayer_RuntimeBridge_nativeUiTouch(JNIEnv* /*env*/, jclass /*clazz*/, jint phase, jfloat x, jfloat y) {
+    ilayer::ui::postTouch(phase, x, y);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ilayer_RuntimeBridge_nativeUiQuit(JNIEnv* /*env*/, jclass /*clazz*/) {
+    ilayer::ui::postQuit(0);
 }
 
 }  // extern "C"

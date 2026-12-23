@@ -30,4 +30,9 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args);
 [[noreturn]] void guestFatal(const std::string& message);
 void guestWrite(int fd, const void* data, size_t n);
 
+// An interactive guest (UIApplicationMain) runs until the user stops it, so the 30 s
+// watchdog of runMain is switched off while this flag is set.
+void setGuestInteractive(bool on);
+bool guestInteractive();
+
 }  // namespace ilayer::loader

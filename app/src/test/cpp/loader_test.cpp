@@ -4,7 +4,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <string>
+#include <thread>
 #include <cstring>
 
 #include "analysis/bytes.h"
@@ -20,6 +24,7 @@
 #include "loader/selftest_images.h"
 #include "objc/objc_internal.h"
 #include "objc/objc_runtime.h"
+#include "ui/ui_host.h"
 
 namespace {
 int g_checks = 0, g_failures = 0;
@@ -46,7 +51,7 @@ void testSelfTest() {
     const SelfTestResult r = runLoaderSelfTest();
     if (!r.allPassed) std::fputs(r.toText().c_str(), stderr);
     CHECK(r.allPassed);
-    CHECK(r.cases.size() == 7);
+    CHECK(r.cases.size() == 8);
     CHECK(r.toJson().find("\"allPassed\":true") != std::string::npos);
 }
 
@@ -255,10 +260,109 @@ void testPacPatcher() {
     CHECK(code[0] == 0xD65F03C0u && code[1] == 0xD65F0FFFu && code[2] == 0xD503201Fu && code[4] == 0xD503201Fu);
 }
 
+
+// ---- native UIKit, driven through the real UIApplicationMain loop on a host thread ----
+namespace uitest {
+struct Rect { double x, y, w, h; };
+struct Point { double x, y; };
+template <typename R = void*, typename... A>
+R tsend(void* o, const char* name, A... a) {
+    objc::SEL s = objc::registerSelector(name);
+    return reinterpret_cast<R (*)(void*, objc::SEL, A...)>(objc::lookupMethod(*static_cast<objc::Class*>(o), s))(o, s, a...);
+}
+template <typename R = void*, typename... A>
+R csend(const char* cls, const char* name, A... a) {
+    objc::Class c = objc::lookUpClass(cls);
+    objc::SEL s = objc::registerSelector(name);
+    return reinterpret_cast<R (*)(void*, objc::SEL, A...)>(objc::lookupMethod(c->isa, s))(c, s, a...);
+}
+void* str(const char* t) { return objc::detail::nsStringMake(t); }
+
+void* gLabel = nullptr;
+int gCount = 0;
+void targetTapped(void*, objc::SEL, void*) {
+    ++gCount;
+    tsend(gLabel, "setText:", str(("Count: " + std::to_string(gCount)).c_str()));
+}
+int delegateLaunch(void* self, objc::SEL, void*, void*) {
+    void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+    void* vc = tsend(csend("UIViewController", "alloc"), "init");
+    void* view = tsend(vc, "view");
+    tsend(view, "setBackgroundColor:", csend("UIColor", "whiteColor"));
+    gLabel = tsend(csend("UILabel", "alloc"), "initWithFrame:", Rect{20, 60, 200, 30});
+    tsend(gLabel, "setText:", str("Hello iLayer"));
+    tsend(view, "addSubview:", gLabel);
+    void* btn = csend("UIButton", "buttonWithType:", 1L);
+    tsend(btn, "setFrame:", Rect{20, 120, 120, 44});
+    tsend(btn, "setTitle:forState:", str("Tap me"), 0UL);
+    void* target = tsend(csend("UITestTarget", "alloc"), "init");
+    tsend(btn, "addTarget:action:forControlEvents:", target, objc::registerSelector("tapped:"), 64UL);
+    tsend(view, "addSubview:", btn);
+    tsend(window, "setRootViewController:", vc);
+    tsend(window, "makeKeyAndVisible");
+    (void)self;
+    return 1;
+}
+bool frameHas(const std::vector<uint8_t>& f, const char* text) {
+    return std::search(f.begin(), f.end(), text, text + std::strlen(text)) != f.end();
+}
+}  // namespace uitest
+
+void testUIKitNative() {
+    using namespace uitest;
+    objc::ObjcShim shim;
+    CHECK(shim.resolve("", "_OBJC_CLASS_$_UIView") != nullptr);
+    auto* main = reinterpret_cast<int (*)(int, char**, void*, void*)>(shim.resolve("", "_UIApplicationMain"));
+    CHECK(main != nullptr);
+    CHECK(shim.resolve("", "_CGRectMake") != nullptr && shim.resolve("", "__dispatch_main_q") != nullptr);
+
+    objc::Class target = objc::detail::defineNativeClass("UITestTarget", objc::lookUpClass("NSObject"), sizeof(void*));
+    objc::detail::addNativeMethod(target, "tapped:", reinterpret_cast<void*>(targetTapped));
+    objc::Class del = objc::detail::defineNativeClass("UITestDelegate", objc::lookUpClass("NSObject"), 16);
+    objc::detail::addNativeMethod(del, "application:didFinishLaunchingWithOptions:", reinterpret_cast<void*>(delegateLaunch));
+
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    int exitCode = -1;
+    std::thread guest([&] { exitCode = main(0, nullptr, nullptr, str("UITestDelegate")); });
+
+    CHECK(ui::waitForFrame(0, 5000));
+    std::vector<uint8_t> frame;
+    uint64_t seq = 0;
+    CHECK(ui::copyFrame(0, &frame, &seq) && seq >= 1);
+    CHECK(frameHas(frame, "Hello iLayer") && frameHas(frame, "Tap me"));
+    CHECK(ui::isRunning());
+
+    // tap inside the button: began + ended
+    ui::postTouch(ui::kTouchBegan, 60, 140);
+    ui::postTouch(ui::kTouchEnded, 60, 140);
+    CHECK(ui::waitForFrame(seq, 5000));
+    CHECK(ui::copyFrame(seq, &frame, &seq) || true);
+    for (int i = 0; i < 50 && !frameHas(frame, "Count: 1"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ui::copyFrame(0, &frame, &seq);
+    }
+    CHECK(gCount == 1 && frameHas(frame, "Count: 1"));
+
+    // tap outside: nothing
+    ui::postTouch(ui::kTouchBegan, 300, 600);
+    ui::postTouch(ui::kTouchEnded, 300, 600);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(gCount == 1);
+
+    ui::postQuit(7);
+    guest.join();
+    CHECK(exitCode == 7 && !ui::isRunning());
+    ui::hostReset();
+}
+
+// ---- ivar sliding: guest subclass of a native class with a different size ----
+
 int main() {
     testPacPatcher();
     testRunFromArchive();
     testFoundationNative();
+    testUIKitNative();
     testObjcRegistration();
     testSelfTest();
     testErrors();

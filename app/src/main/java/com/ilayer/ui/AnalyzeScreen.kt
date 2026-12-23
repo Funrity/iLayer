@@ -61,6 +61,7 @@ import com.ilayer.Finding
 import com.ilayer.ImportStat
 import com.ilayer.MachODetail
 import com.ilayer.RunUiState
+import com.ilayer.RuntimeBridge
 import com.ilayer.Severity
 import com.ilayer.ui.theme.MonospaceStyle
 import com.ilayer.ui.theme.StatusBusy
@@ -72,11 +73,15 @@ import com.ilayer.ui.theme.StatusIdle
 fun AnalyzeScreen(viewModel: AnalysisViewModel, onBack: () -> Unit) {
     val state by viewModel.state.collectAsState()
     val runState by viewModel.run.collectAsState()
+    val uiActive by viewModel.uiActive.collectAsState()
     val context = LocalContext.current
+    val metrics = context.resources.displayMetrics
 
     when (val r = runState) {
         RunUiState.Idle -> {}
-        is RunUiState.Running -> AlertDialog(
+        is RunUiState.Running -> if (uiActive) {
+            AppScreen(onStop = { RuntimeBridge.uiQuit() })
+        } else AlertDialog(
             onDismissRequest = {},
             confirmButton = {},
             title = { Text("Running ${r.title}") },
@@ -147,7 +152,7 @@ fun AnalyzeScreen(viewModel: AnalysisViewModel, onBack: () -> Unit) {
                     is AnalysisUiState.Done -> ReportView(
                         fileName = s.fileName,
                         report = s.report,
-                        onRun = viewModel::runCandidate,
+                        onRun = { c -> viewModel.runCandidate(c, metrics.widthPixels, metrics.heightPixels) },
                         onPickAnother = { picker.launch(arrayOf("*/*")) },
                         onCopy = { copyToClipboard(context, s.report.rawJson) },
                     )

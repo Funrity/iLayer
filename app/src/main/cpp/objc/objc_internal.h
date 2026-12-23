@@ -3,6 +3,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "objc_runtime.h"
 
@@ -18,6 +19,8 @@ void* allocInstance(Class cls);        // zeroed instance with retain count 1
 void* retainObj(void* o);
 void releaseObj(void* o);
 void* autoreleaseObj(void* o);
+void* poolPush();                      // autorelease pool of the calling thread
+void poolPop(void* token);
 void nsobjectDealloc(void* self);      // runs ivar destructors and frees
 IMP lookupForSendImp(void* self, SEL s);
 bool isKindOf(void* obj, Class cls);
@@ -28,6 +31,17 @@ void* foundationResolve(const std::string& symbol);  // nullptr when unknown
 bool isBlockObject(const void* obj);                 // isa is one of the _NSConcrete*Block classes
 void* blockRetain(void* block);
 void blockRelease(void* block);
+
+// Helpers for other native modules (UIKit). Results of the *Make functions are autoreleased.
+std::string nsStringValue(void* str);
+void* nsStringMake(const std::string& utf8);
+bool nsIsString(void* obj);
+void* nsArrayMake(const std::vector<void*>& items);
+
+// UIKit (ui/uikit.cpp)
+void initUIKit();
+void publishFrameForTests();
+void* uikitResolve(const std::string& symbol);  // nullptr when unknown
 
 // printf-style formatting used by NSLog / stringWithFormat: (exposed for tests).
 // `args` points at 8-byte argument slots, as laid out on the stack by the Darwin

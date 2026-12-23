@@ -9,7 +9,7 @@
 #   ctest --test-dir build-host --output-on-failure
 cmake_minimum_required(VERSION 3.22.1)
 
-project(iLayer VERSION 0.7.0 LANGUAGES CXX)
+project(iLayer VERSION 0.8.0 LANGUAGES CXX)
 
 option(ILAYER_BUILD_TESTS "Build native tests" ON)
 

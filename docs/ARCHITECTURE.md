@@ -189,3 +189,19 @@ Authenticated fixups are decoded and stripped: chained formats 1/9/12 and arm64e
 - `LDRAA/LDRAB` with offsets below -256 (or write-back outside -256..255) have no single-instruction
   equivalent; the load is refused and the first location is reported.
 - This does not make system apps run: their real code is in the dyld shared cache.
+
+## Native UIKit (Stage 6)
+
+`ui/uikit.cpp` implements a small UIKit as native Objective-C classes (instances are plain structs with the
+isa pointer first). Classes of a loaded app that subclass them get their instance variables *slid* behind the
+native layout when the image is registered (`registerImage` rewrites `class_ro_t` and the ivar offset
+variables, superclass first).
+
+* `UIApplicationMain` creates the delegate, sends `application:didFinishLaunchingWithOptions:` and then runs an
+  event loop on the guest thread (touches, timers, main-queue blocks). While it runs the 30 s runner watchdog is off.
+* After every event the view tree is laid out (`layoutSubviews`) and rendered into a binary display list
+  (fill / stroke / text / clip, format in `ui/ui_host.h`). The JNI layer hands the latest frame to Kotlin
+  (`DisplayList`, `AppScreen`), which draws it with Compose `Canvas` and posts touches back.
+* Text width uses an approximation (about 0.55 em per Latin character), so `sizeToFit` can differ slightly from iOS.
+* Not implemented: `drawRect:` / Core Graphics, images, scroll and table views, gesture recognizers, navigation
+  controllers, text input, Auto Layout, transforms, animations (blocks run immediately).

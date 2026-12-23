@@ -75,6 +75,21 @@ object RuntimeBridge {
      */
     fun runProgram(fd: Int, kind: String, path: String): String = guarded("") { nativeRunProgram(fd, kind, path).orEmpty() }
 
+    /** Stage 6: real screen size in pixels, set before a program starts. */
+    fun uiSetScreen(widthPx: Int, heightPx: Int) = guarded(Unit) { nativeUiSetScreen(widthPx, heightPx) }
+
+    /** True while a program is inside UIApplicationMain. */
+    fun uiRunning(): Boolean = guarded(false) { nativeUiRunning() }
+
+    /** The latest frame newer than [afterSeq]: 8 bytes little endian sequence number + display list; null if none. */
+    fun uiFrame(afterSeq: Long): ByteArray? = guarded(null) { nativeUiFrame(afterSeq) }
+
+    /** phase: 0 began, 1 moved, 2 ended, 3 cancelled; coordinates in points. */
+    fun uiTouch(phase: Int, x: Float, y: Float) = guarded(Unit) { nativeUiTouch(phase, x, y) }
+
+    /** Asks the running UIKit program to exit. */
+    fun uiQuit() = guarded(Unit) { nativeUiQuit() }
+
     private inline fun <T> guarded(fallback: T, block: () -> T): T {
         if (!isLoaded) return fallback
         return try {
@@ -109,4 +124,14 @@ object RuntimeBridge {
     @JvmStatic private external fun nativeRunLoaderSelfTest(): String?
 
     @JvmStatic private external fun nativeRunProgram(fd: Int, kind: String, path: String): String?
+
+    @JvmStatic private external fun nativeUiSetScreen(widthPx: Int, heightPx: Int)
+
+    @JvmStatic private external fun nativeUiRunning(): Boolean
+
+    @JvmStatic private external fun nativeUiFrame(afterSeq: Long): ByteArray?
+
+    @JvmStatic private external fun nativeUiTouch(phase: Int, x: Float, y: Float)
+
+    @JvmStatic private external fun nativeUiQuit()
 }

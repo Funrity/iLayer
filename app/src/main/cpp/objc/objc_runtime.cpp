@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -647,21 +648,66 @@ bool registerImage(loader::LoadedImage& image, ImageSummary* summary, std::strin
     // 1. classes
     if (!forEachPointer(r, "__objc_classlist", [&](const char* slot) { return registerClass(r, static_cast<Class>(const_cast<void*>(ptrAt(slot)))); })) return fail();
 
-    // 2. instance layout: ivar offsets were baked in by the compiler against the superclass size
-    for (Class cls : r.classes) {
-        const ClassInfo* ci = infoOf(cls);
-        const char* ro = reinterpret_cast<const char*>(cls->bits & ~static_cast<uintptr_t>(7));
-        if (!cls->superclass) continue;
-        const ClassInfo* sup = infoOf(cls->superclass);
-        if (!sup) {
-            r.fail("class " + ci->name + " has a superclass that is not registered");
-            return fail();
-        }
-        if (u32(ro + 4) != sup->instanceSize) {
-            r.fail("class " + ci->name + " needs ivar sliding (superclass " + sup->name + " has size " + std::to_string(sup->instanceSize) +
-                   ", expected " + std::to_string(u32(ro + 4)) + "); not supported");
-            return fail();
-        }
+    // 2. instance layout: ivar offsets were baked in by the compiler against the superclass size that
+    //    was current at build time. When our (native) superclass has a different size, slide them.
+    {
+        std::unordered_set<Class> done;
+        std::function<bool(Class)> slide = [&](Class cls) -> bool {
+            if (!done.insert(cls).second) return true;
+            if (!cls->superclass) return true;
+            ClassInfo* ci = infoOf(cls);
+            ClassInfo* sup = infoOf(cls->superclass);
+            if (!sup) {
+                r.fail("class " + ci->name + " has a superclass that is not registered");
+                return false;
+            }
+            if (sup->imageId == image.id() && !slide(cls->superclass)) return false;
+            char* ro = reinterpret_cast<char*>(cls->bits & ~static_cast<uintptr_t>(7));
+            const uint32_t start = u32(ro + 4), size = u32(ro + 8);
+            if (start == sup->instanceSize) {
+                ci->instanceSize = size;
+                return true;
+            }
+            const int64_t delta = static_cast<int64_t>(sup->instanceSize) - static_cast<int64_t>(start);
+            if (static_cast<int64_t>(size) + delta < static_cast<int64_t>(sup->instanceSize)) {
+                r.fail("class " + ci->name + ": cannot slide instance layout");
+                return false;
+            }
+            const uint32_t newSize = static_cast<uint32_t>(size + delta);
+            std::memcpy(ro + 4, &sup->instanceSize, 4);
+            std::memcpy(ro + 8, &newSize, 4);
+            ci->instanceSize = newSize;
+            const void* ivars = ptrAt(ro + 48);
+            if (ivars) {
+                const char* il = static_cast<const char*>(ivars);
+                if (!image.contains(il, 8)) {
+                    r.fail("class " + ci->name + ": ivar list outside the image");
+                    return false;
+                }
+                const uint32_t entsize = u32(il) & ~3u, count = u32(il + 4);
+                if (entsize < 32 || !image.contains(il, 8 + static_cast<size_t>(count) * entsize)) {
+                    r.fail("class " + ci->name + ": malformed ivar list");
+                    return false;
+                }
+                for (uint32_t i = 0; i < count; ++i) {
+                    char* ent = const_cast<char*>(il) + 8 + static_cast<size_t>(i) * entsize;
+                    void* offp = const_cast<void*>(ptrAt(ent));
+                    if (!offp || !image.contains(offp, 4)) continue;
+                    int32_t off;
+                    std::memcpy(&off, offp, 4);
+                    const int64_t n = static_cast<int64_t>(off) + delta;
+                    if (n < 0 || n > 0x7fffffff) {
+                        r.fail("class " + ci->name + ": ivar offset out of range after sliding");
+                        return false;
+                    }
+                    off = static_cast<int32_t>(n);
+                    std::memcpy(offp, &off, 4);
+                }
+            }
+            return true;
+        };
+        for (Class cls : r.classes)
+            if (!slide(cls)) return fail();
     }
 
     // 3. categories (method names are still plain strings here)
@@ -792,6 +838,8 @@ void* retainObj(void* o) { return retainObject(o); }
 void releaseObj(void* o) { releaseObject(o); }
 void* autoreleaseObj(void* o) { return autoreleaseObject(o); }
 void nsobjectDealloc(void* self) { nso_dealloc(self, nullptr); }
+void* poolPush() { return ilayer_objc_autoreleasePoolPush(); }
+void poolPop(void* token) { ilayer_objc_autoreleasePoolPop(token); }
 IMP lookupForSendImp(void* self, SEL s) { return lookupForSend(self, s); }
 bool isKindOf(void* obj, Class cls) { return obj && nso_isKindOfClass(obj, nullptr, cls); }
 

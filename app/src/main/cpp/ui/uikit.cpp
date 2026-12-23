@@ -1,0 +1,1390 @@
+// Stage 6: a native, small UIKit. Guest apps that call UIApplicationMain get UIView,
+// UILabel, UIButton, UIViewController, UIWindow, ... implemented here on top of the
+// Objective-C runtime. Views are plain structs (isa first) so compiled subclasses get
+// their ivars slid behind them. Drawing is a display list that the Android UI renders
+// (see ui_host.h); touches arrive from Android as events for the guest thread.
+//
+// Not implemented: drawRect:/Core Graphics, images, table/scroll/collection views,
+// gesture recognizers, navigation controllers, text input, Auto Layout, transforms.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "../loader/runner.h"
+#include "../objc/objc_internal.h"
+#include "ui_host.h"
+
+namespace ilayer::objc::detail {
+namespace {
+
+using ilayer::objc::Class;
+using ilayer::objc::SEL;
+
+struct Rect { double x, y, w, h; };
+struct Point { double x, y; };
+struct Size { double w, h; };
+
+SEL S(const char* n) { return registerSelector(n); }
+template <typename F>
+void* P(F f) { return reinterpret_cast<void*>(f); }
+bool B(uint32_t v) { return (v & 0xff) != 0; }
+
+template <typename R = void*, typename... A>
+R send(void* o, const char* name, A... a) {
+    SEL s = S(name);
+    return reinterpret_cast<R (*)(void*, SEL, A...)>(lookupForSendImp(o, s))(o, s, a...);
+}
+bool responds(void* o, const char* name) { return o && lookupMethod(*static_cast<Class*>(o), S(name)) != nullptr; }
+
+void setObj(void** slot, void* v) {
+    if (*slot == v) return;
+    void* old = *slot;
+    *slot = v ? retainObj(v) : nullptr;
+    if (old) releaseObj(old);
+}
+
+// ------------------------------------------------------------ object layouts --
+
+struct Color { Class isa; double r, g, b, a; };
+struct Font { Class isa; double size; int32_t bold, pad; };
+struct View {
+    Class isa;
+    Rect frame;
+    double bx, by;
+    View* superview;
+    void** subs;
+    int64_t nsubs, capsubs;
+    void* bg;
+    double alpha;
+    int32_t hidden, tag, clips, interaction, needsLayout, autoresize;
+    double radius, borderW;
+    void* borderColor;
+    void* layer;
+};
+struct Layer { Class isa; View* owner; };
+struct Target { void* target; SEL action; uint64_t mask; };
+struct Control : View {
+    Target* targets;
+    int64_t nt, capt;
+    int32_t highlighted, enabled, selected, pad;
+};
+struct Button : Control {
+    void* titles[2];
+    void* colors[2];
+    void* label;  // UILabel used for drawing and exposed as titleLabel
+    int64_t type;
+};
+struct Label : View {
+    void* text;
+    void* font;
+    void* color;
+    int64_t align, lines;
+};
+struct Window : View {
+    void* root;
+    int32_t key, visible;
+};
+struct VC { Class isa; void* view; void* title; int32_t loaded, pad; };
+struct App { Class isa; void* delegate; Window* keyWindow; };
+struct Touch { Class isa; double x, y; View* view; int64_t phase; };
+struct Timer { Class isa; double interval; void* target; SEL sel; void* userInfo; void* block; int32_t repeats, valid; };
+
+Class gColor, gFont, gView, gLabel, gControl, gButton, gWindow, gVC, gApp, gScreen, gTouch, gEvent, gLayer, gTimer, gDevice;
+View* V(void* o) { return static_cast<View*>(o); }
+
+// ------------------------------------------------------------------- host state --
+
+struct Task {
+    int64_t due;
+    uint64_t seq;
+    std::function<void()> fn;
+};
+struct Event { int kind; int phase; double x, y; };  // kind 0 touch
+
+struct Host {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable frameCv;
+    std::deque<Event> events;
+    std::vector<Task> tasks;
+    uint64_t taskSeq = 0;
+    bool quit = false, running = false;
+    int quitCode = 0;
+    std::vector<uint8_t> frame;
+    uint64_t seq = 0;
+    double widthPt = 390, heightPt = 844, scale = 3;
+};
+Host& H() { static Host h; return h; }
+
+int64_t nowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+void postTask(double delaySec, std::function<void()> fn) {
+    Host& h = H();
+    {
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.tasks.push_back({nowNs() + static_cast<int64_t>(std::max(0.0, delaySec) * 1e9), h.taskSeq++, std::move(fn)});
+    }
+    h.cv.notify_all();
+}
+
+std::vector<View*> gWindows;  // visible windows, back to front (retained)
+App* gAppObj = nullptr;
+void* gTouchView = nullptr;
+void* gEventObj = nullptr;
+
+// -------------------------------------------------------------------- UIColor --
+
+Color* newColor(Class cls, double r, double g, double b, double a) {
+    Color* c = static_cast<Color*>(allocInstance(cls));
+    c->r = r; c->g = g; c->b = b; c->a = a;
+    return c;
+}
+void* retColor(double r, double g, double b, double a) { return autoreleaseObj(newColor(gColor, r, g, b, a)); }
+
+uint32_t argbOf(void* color, double alphaMul) {
+    if (!color) return 0;
+    const Color* c = static_cast<Color*>(color);
+    auto q = [](double v) { return static_cast<uint32_t>(std::lround(std::min(1.0, std::max(0.0, v)) * 255.0)); };
+    return (q(c->a * alphaMul) << 24) | (q(c->r) << 16) | (q(c->g) << 8) | q(c->b);
+}
+
+struct NamedColor { const char* name; double r, g, b, a; };
+const NamedColor kColors[] = {
+    {"whiteColor", 1, 1, 1, 1},       {"blackColor", 0, 0, 0, 1},       {"redColor", 1, 0, 0, 1},
+    {"greenColor", 0, 1, 0, 1},       {"blueColor", 0, 0, 1, 1},        {"yellowColor", 1, 1, 0, 1},
+    {"orangeColor", 1, 0.5, 0, 1},    {"purpleColor", 0.5, 0, 0.5, 1},  {"brownColor", 0.6, 0.4, 0.2, 1},
+    {"cyanColor", 0, 1, 1, 1},        {"magentaColor", 1, 0, 1, 1},     {"grayColor", 0.5, 0.5, 0.5, 1},
+    {"lightGrayColor", 2.0 / 3, 2.0 / 3, 2.0 / 3, 1}, {"darkGrayColor", 1.0 / 3, 1.0 / 3, 1.0 / 3, 1},
+    {"clearColor", 0, 0, 0, 0},
+    {"systemBlueColor", 0, 122 / 255.0, 1, 1},        {"systemRedColor", 1, 59 / 255.0, 48 / 255.0, 1},
+    {"systemGreenColor", 76 / 255.0, 217 / 255.0, 100 / 255.0, 1}, {"systemOrangeColor", 1, 149 / 255.0, 0, 1},
+    {"systemYellowColor", 1, 204 / 255.0, 0, 1},      {"systemPinkColor", 1, 45 / 255.0, 85 / 255.0, 1},
+    {"systemPurpleColor", 88 / 255.0, 86 / 255.0, 214 / 255.0, 1}, {"systemTealColor", 90 / 255.0, 200 / 255.0, 250 / 255.0, 1},
+    {"systemGrayColor", 142 / 255.0, 142 / 255.0, 147 / 255.0, 1}, {"lightTextColor", 1, 1, 1, 0.6},
+    {"darkTextColor", 0, 0, 0, 1},    {"groupTableViewBackgroundColor", 0.937, 0.937, 0.957, 1},
+};
+constexpr size_t kNumColors = sizeof(kColors) / sizeof(kColors[0]);
+template <size_t I>
+void* colorGetter(void*, SEL) { return retColor(kColors[I].r, kColors[I].g, kColors[I].b, kColors[I].a); }
+template <size_t I>
+void registerColorGetters(Class meta) {
+    addNativeClassMethod(meta, kColors[I].name, P(&colorGetter<I>));
+    if constexpr (I + 1 < kNumColors) registerColorGetters<I + 1>(meta);
+}
+
+extern "C" {
+void* col_rgba(void*, SEL, double r, double g, double b, double a) { return retColor(r, g, b, a); }
+void* col_white(void*, SEL, double w, double a) { return retColor(w, w, w, a); }
+void* col_self(void* c, SEL) { return c; }
+double col_alpha(void* c, SEL) { return static_cast<Color*>(c)->a; }
+void* col_withAlpha(void* c, SEL, double a) { Color* o = static_cast<Color*>(c); return retColor(o->r, o->g, o->b, a); }
+}
+
+// --------------------------------------------------------------------- UIFont --
+
+Font* newFont(double size, bool bold) {
+    Font* f = static_cast<Font*>(allocInstance(gFont));
+    f->size = size > 0 ? size : 17;
+    f->bold = bold;
+    return f;
+}
+extern "C" {
+void* font_system(void*, SEL, double s) { return autoreleaseObj(newFont(s, false)); }
+void* font_bold(void*, SEL, double s) { return autoreleaseObj(newFont(s, true)); }
+void* font_weight(void*, SEL, double s, double w) { return autoreleaseObj(newFont(s, w >= 0.3)); }
+void* font_named(void*, SEL, void* name, double s) {
+    const std::string n = nsStringValue(name);
+    return autoreleaseObj(newFont(s, n.find("Bold") != std::string::npos || n.find("Heavy") != std::string::npos));
+}
+void* font_preferred(void*, SEL, void*) { return autoreleaseObj(newFont(17, false)); }
+double font_size(void* f, SEL) { return static_cast<Font*>(f)->size; }
+double font_lineHeight(void* f, SEL) { return std::ceil(static_cast<Font*>(f)->size * 1.2); }
+}
+
+// ----------------------------------------------------------- text measurement --
+
+double textWidth(const std::string& s, double size, bool bold) {
+    double w = 0;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
+        size_t n = 1;
+        if (c >= 0xF0) { n = 4; cp = c & 7; } else if (c >= 0xE0) { n = 3; cp = c & 15; } else if (c >= 0xC0) { n = 2; cp = c & 31; }
+        for (size_t k = 1; k < n && i + k < s.size(); ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 63);
+        i += n;
+        if (cp < 0x80) w += size * (bold ? 0.58 : 0.55);
+        else if (cp >= 0x2E80 || cp >= 0x1F000) w += size;
+        else w += size * 0.6;
+    }
+    return w;
+}
+
+Size labelFit(Label* l, double maxW) {
+    const Font* f = static_cast<Font*>(l->font);
+    const double size = f ? f->size : 17;
+    const std::string t = nsStringValue(l->text);
+    const double lineH = std::ceil(size * 1.2);
+    if (t.empty()) return {0, 0};
+    double tw = textWidth(t, size, f && f->bold);
+    if (l->lines == 1 || maxW <= 0 || tw <= maxW) return {std::ceil(tw), lineH};
+    int64_t n = static_cast<int64_t>(std::ceil(tw / maxW));
+    if (l->lines > 0) n = std::min<int64_t>(n, l->lines);
+    return {maxW, lineH * static_cast<double>(n)};
+}
+
+// ----------------------------------------------------------------------- UIView --
+
+void markLayout(View* v) { v->needsLayout = 1; }
+
+void applyDefaults(View* v) {
+    v->alpha = 1;
+    v->interaction = 1;
+    v->needsLayout = 1;
+    Class c = v->isa;
+    if (isKindOf(v, gLabel)) {
+        Label* l = static_cast<Label*>(v);
+        v->interaction = 0;
+        if (!l->font) l->font = retainObj(newFont(17, false));
+        if (!l->color) l->color = retainObj(newColor(gColor, 0, 0, 0, 1));
+        l->lines = 1;
+    }
+    if (isKindOf(v, gControl)) static_cast<Control*>(v)->enabled = 1;
+    if (isKindOf(v, gButton)) {
+        Button* b = static_cast<Button*>(v);
+        Label* l = static_cast<Label*>(allocInstance(gLabel));
+        applyDefaults(l);
+        setObj(&l->font, newFont(15, false));
+        l->align = 1;
+        b->label = l;
+        b->colors[0] = retainObj(newColor(gColor, 0, 122 / 255.0, 1, 1));
+        b->colors[1] = nullptr;
+    }
+    (void)c;
+}
+
+void setFrameInternal(View* v, Rect nf) {
+    const Rect old = v->frame;
+    v->frame = nf;
+    if (old.w != nf.w || old.h != nf.h) {
+        markLayout(v);
+        for (int64_t i = 0; i < v->nsubs; ++i) {
+            View* c = V(v->subs[i]);
+            const int m = c->autoresize;
+            if (!m) continue;
+            Rect r = c->frame;
+            const double dw = nf.w - old.w, dh = nf.h - old.h;
+            if (int fx = ((m & 1) ? 1 : 0) + ((m & 2) ? 1 : 0) + ((m & 4) ? 1 : 0)) {
+                const double e = dw / fx;
+                if (m & 1) r.x += e;
+                if (m & 2) r.w += e;
+            }
+            if (int fy = ((m & 8) ? 1 : 0) + ((m & 16) ? 1 : 0) + ((m & 32) ? 1 : 0)) {
+                const double e = dh / fy;
+                if (m & 8) r.y += e;
+                if (m & 16) r.h += e;
+            }
+            setFrameInternal(c, r);
+        }
+    }
+}
+
+void removeSub(View* c) {
+    View* p = c->superview;
+    if (!p) return;
+    for (int64_t i = 0; i < p->nsubs; ++i) {
+        if (p->subs[i] == c) {
+            std::memmove(&p->subs[i], &p->subs[i + 1], static_cast<size_t>(p->nsubs - i - 1) * sizeof(void*));
+            --p->nsubs;
+            break;
+        }
+    }
+    c->superview = nullptr;
+    markLayout(p);
+    autoreleaseObj(c);  // drops the parent's reference without freeing under the caller's feet
+}
+void insertSub(View* p, View* c, int64_t idx) {
+    if (!c) return;
+    if (c->superview) removeSub(c);
+    if (p->nsubs + 1 > p->capsubs) {
+        p->capsubs = p->capsubs ? p->capsubs * 2 : 8;
+        p->subs = static_cast<void**>(std::realloc(p->subs, static_cast<size_t>(p->capsubs) * sizeof(void*)));
+    }
+    if (idx < 0 || idx > p->nsubs) idx = p->nsubs;
+    std::memmove(&p->subs[idx + 1], &p->subs[idx], static_cast<size_t>(p->nsubs - idx) * sizeof(void*));
+    p->subs[idx] = retainObj(c);
+    ++p->nsubs;
+    c->superview = p;
+    markLayout(p);
+    markLayout(c);
+    send(c, "didMoveToSuperview");
+}
+int64_t indexOfSub(View* p, void* c) {
+    for (int64_t i = 0; i < p->nsubs; ++i) if (p->subs[i] == c) return i;
+    return -1;
+}
+
+Point absOrigin(View* v) {
+    Point o{0, 0};
+    for (View* c = v; c; c = c->superview) {
+        o.x += c->frame.x;
+        o.y += c->frame.y;
+        if (c->superview) { o.x -= c->superview->bx; o.y -= c->superview->by; }
+    }
+    return o;
+}
+
+extern "C" {
+void* view_init(void* self, SEL) { applyDefaults(V(self)); return self; }
+void* view_initWithFrame(void* self, SEL, Rect f) { applyDefaults(V(self)); V(self)->frame = f; return self; }
+void view_dealloc(void* self, SEL) {
+    View* v = V(self);
+    for (int64_t i = 0; i < v->nsubs; ++i) { V(v->subs[i])->superview = nullptr; releaseObj(v->subs[i]); }
+    std::free(v->subs);
+    v->subs = nullptr;
+    v->nsubs = 0;
+    setObj(&v->bg, nullptr);
+    setObj(&v->borderColor, nullptr);
+    if (v->layer) { static_cast<Layer*>(v->layer)->owner = nullptr; releaseObj(v->layer); v->layer = nullptr; }
+    if (isKindOf(self, gLabel)) {
+        Label* l = static_cast<Label*>(self);
+        setObj(&l->text, nullptr); setObj(&l->font, nullptr); setObj(&l->color, nullptr);
+    }
+    if (isKindOf(self, gControl)) { std::free(static_cast<Control*>(self)->targets); static_cast<Control*>(self)->targets = nullptr; }
+    if (isKindOf(self, gButton)) {
+        Button* b = static_cast<Button*>(self);
+        for (int i = 0; i < 2; ++i) { setObj(&b->titles[i], nullptr); setObj(&b->colors[i], nullptr); }
+        setObj(&b->label, nullptr);
+    }
+    if (isKindOf(self, gWindow)) setObj(&static_cast<Window*>(self)->root, nullptr);
+    nsobjectDealloc(self);
+}
+Rect view_frame(void* s, SEL) { return V(s)->frame; }
+void view_setFrame(void* s, SEL, Rect f) { setFrameInternal(V(s), f); }
+Rect view_bounds(void* s, SEL) { return {V(s)->bx, V(s)->by, V(s)->frame.w, V(s)->frame.h}; }
+void view_setBounds(void* s, SEL, Rect b) {
+    View* v = V(s);
+    v->bx = b.x; v->by = b.y;
+    setFrameInternal(v, {v->frame.x, v->frame.y, b.w, b.h});
+}
+Point view_center(void* s, SEL) { View* v = V(s); return {v->frame.x + v->frame.w / 2, v->frame.y + v->frame.h / 2}; }
+void view_setCenter(void* s, SEL, Point c) { View* v = V(s); v->frame.x = c.x - v->frame.w / 2; v->frame.y = c.y - v->frame.h / 2; }
+void* view_bg(void* s, SEL) { return V(s)->bg; }
+void view_setBg(void* s, SEL, void* c) { setObj(&V(s)->bg, c); }
+double view_alpha(void* s, SEL) { return V(s)->alpha; }
+void view_setAlpha(void* s, SEL, double a) { V(s)->alpha = a; }
+int view_isHidden(void* s, SEL) { return V(s)->hidden; }
+void view_setHidden(void* s, SEL, uint32_t h) {
+    V(s)->hidden = B(h);
+    if (isKindOf(s, gWindow)) {
+        auto it = std::find(gWindows.begin(), gWindows.end(), V(s));
+        if (!B(h) && it == gWindows.end()) { gWindows.push_back(V(s)); retainObj(s); }
+        if (B(h) && it != gWindows.end()) { gWindows.erase(it); releaseObj(s); }
+    }
+}
+long view_tag(void* s, SEL) { return V(s)->tag; }
+void view_setTag(void* s, SEL, long t) { V(s)->tag = static_cast<int32_t>(t); }
+int view_clips(void* s, SEL) { return V(s)->clips; }
+void view_setClips(void* s, SEL, uint32_t c) { V(s)->clips = B(c); }
+int view_interaction(void* s, SEL) { return V(s)->interaction; }
+void view_setInteraction(void* s, SEL, uint32_t c) { V(s)->interaction = B(c); }
+void view_setAutoresize(void* s, SEL, unsigned long m) { V(s)->autoresize = static_cast<int32_t>(m); }
+unsigned long view_autoresize(void* s, SEL) { return static_cast<unsigned long>(V(s)->autoresize); }
+void view_noop(void*, SEL) {}
+void view_noopArg(void*, SEL, void*) {}
+void view_noopInt(void*, SEL, long) {}
+void view_noopDouble(void*, SEL, double) {}
+void* view_superview(void* s, SEL) { return V(s)->superview; }
+void* view_subviews(void* s, SEL) {
+    View* v = V(s);
+    return nsArrayMake(std::vector<void*>(v->subs, v->subs + v->nsubs));
+}
+void* view_window(void* s, SEL) {
+    for (View* v = V(s); v; v = v->superview) if (isKindOf(v, gWindow)) return v;
+    return nullptr;
+}
+void view_addSubview(void* s, SEL, void* c) { insertSub(V(s), V(c), -1); }
+void view_removeFromSuperview(void* s, SEL) { removeSub(V(s)); }
+void view_insertAt(void* s, SEL, void* c, long i) { insertSub(V(s), V(c), i); }
+void view_insertAbove(void* s, SEL, void* c, void* ref) {
+    const int64_t i = indexOfSub(V(s), ref);
+    insertSub(V(s), V(c), i < 0 ? -1 : i + 1);
+}
+void view_insertBelow(void* s, SEL, void* c, void* ref) {
+    const int64_t i = indexOfSub(V(s), ref);
+    insertSub(V(s), V(c), i < 0 ? 0 : i);
+}
+void view_toFront(void* s, SEL, void* c) {
+    if (indexOfSub(V(s), c) < 0) return;
+    retainObj(c);
+    removeSub(V(c));
+    insertSub(V(s), V(c), -1);
+    releaseObj(c);
+}
+void view_toBack(void* s, SEL, void* c) {
+    if (indexOfSub(V(s), c) < 0) return;
+    retainObj(c);
+    removeSub(V(c));
+    insertSub(V(s), V(c), 0);
+    releaseObj(c);
+}
+void* view_viewWithTag(void* s, SEL, long t) {
+    View* v = V(s);
+    if (v->tag == t) return v;
+    for (int64_t i = 0; i < v->nsubs; ++i)
+        if (void* r = view_viewWithTag(v->subs[i], nullptr, t)) return r;
+    return nullptr;
+}
+void view_setNeedsLayout(void* s, SEL) { markLayout(V(s)); }
+void view_layoutIfNeeded(void* s, SEL) {
+    View* v = V(s);
+    if (v->needsLayout) { v->needsLayout = 0; send(v, "layoutSubviews"); }
+}
+Size view_sizeThatFits(void* s, SEL, Size);
+void view_sizeToFit(void* s, SEL) {
+    View* v = V(s);
+    Size z = send<Size>(v, "sizeThatFits:", Size{v->frame.w, v->frame.h});
+    setFrameInternal(v, {v->frame.x, v->frame.y, z.w, z.h});
+}
+Size view_sizeThatFits(void* s, SEL, Size) { return {V(s)->frame.w, V(s)->frame.h}; }
+Point view_convertTo(void* s, SEL, Point p, void* to) {
+    Point a = absOrigin(V(s)), b = to ? absOrigin(V(to)) : Point{0, 0};
+    return {p.x + a.x - b.x, p.y + a.y - b.y};
+}
+Point view_convertFrom(void* s, SEL, Point p, void* from) {
+    Point a = from ? absOrigin(V(from)) : Point{0, 0}, b = absOrigin(V(s));
+    return {p.x + a.x - b.x, p.y + a.y - b.y};
+}
+int view_pointInside(void* s, SEL, Point p, void*) {
+    View* v = V(s);
+    return p.x >= v->bx && p.y >= v->by && p.x < v->bx + v->frame.w && p.y < v->by + v->frame.h;
+}
+void* view_hitTest(void* s, SEL, Point p, void* ev) {
+    View* v = V(s);
+    if (v->hidden || !v->interaction || v->alpha < 0.01) return nullptr;
+    if (!send<int>(v, "pointInside:withEvent:", p, ev)) return nullptr;
+    for (int64_t i = v->nsubs; i-- > 0;) {
+        View* c = V(v->subs[i]);
+        Point cp{p.x + v->bx - c->frame.x, p.y + v->by - c->frame.y};
+        if (void* r = send<void*>(c, "hitTest:withEvent:", cp, ev)) return r;
+    }
+    return v;
+}
+// Default touch handling forwards to the superview (the next responder).
+void view_touchesBegan(void* s, SEL, void* t, void* e) { if (V(s)->superview) send(V(s)->superview, "touchesBegan:withEvent:", t, e); }
+void view_touchesMoved(void* s, SEL, void* t, void* e) { if (V(s)->superview) send(V(s)->superview, "touchesMoved:withEvent:", t, e); }
+void view_touchesEnded(void* s, SEL, void* t, void* e) { if (V(s)->superview) send(V(s)->superview, "touchesEnded:withEvent:", t, e); }
+void view_touchesCancelled(void* s, SEL, void* t, void* e) { if (V(s)->superview) send(V(s)->superview, "touchesCancelled:withEvent:", t, e); }
+
+// animations run instantly
+void* anim_block(void* blk) { return blk; }
+void callBlock(void* blk) { if (blk) reinterpret_cast<void (*)(void*)>(*reinterpret_cast<void**>(static_cast<char*>(blk) + 16))(blk); }
+void callBlockBool(void* blk, int v) { if (blk) reinterpret_cast<void (*)(void*, int)>(*reinterpret_cast<void**>(static_cast<char*>(blk) + 16))(blk, v); }
+void view_animate1(void*, SEL, double, void* anim) { callBlock(anim); }
+void view_animate2(void*, SEL, double, void* anim, void* done) { callBlock(anim); callBlockBool(done, 1); }
+void view_animate4(void*, SEL, double, double, unsigned long, void* anim, void* done) { callBlock(anim); callBlockBool(done, 1); }
+
+// ----------------------------------------------------------------------- CALayer --
+
+void* view_layer(void* s, SEL) {
+    View* v = V(s);
+    if (!v->layer) { Layer* l = static_cast<Layer*>(allocInstance(gLayer)); l->owner = v; v->layer = l; }
+    return v->layer;
+}
+double layer_radius(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<Layer*>(l)->owner->radius : 0; }
+void layer_setRadius(void* l, SEL, double r) { if (View* v = static_cast<Layer*>(l)->owner) v->radius = r; }
+double layer_borderW(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<Layer*>(l)->owner->borderW : 0; }
+void layer_setBorderW(void* l, SEL, double w) { if (View* v = static_cast<Layer*>(l)->owner) v->borderW = w; }
+void* layer_borderColor(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<Layer*>(l)->owner->borderColor : nullptr; }
+void layer_setBorderColor(void* l, SEL, void* c) { if (View* v = static_cast<Layer*>(l)->owner) setObj(&v->borderColor, c); }
+int layer_masks(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<Layer*>(l)->owner->clips : 0; }
+void layer_setMasks(void* l, SEL, uint32_t m) { if (View* v = static_cast<Layer*>(l)->owner) v->clips = B(m); }
+void layer_noop(void*, SEL, void*) {}
+}  // extern "C"
+
+// --------------------------------------------------------------------- UILabel --
+
+extern "C" {
+void* label_text(void* s, SEL) { return static_cast<Label*>(s)->text; }
+void label_setText(void* s, SEL, void* t) { setObj(&static_cast<Label*>(s)->text, t); }
+void* label_font(void* s, SEL) { return static_cast<Label*>(s)->font; }
+void label_setFont(void* s, SEL, void* f) { setObj(&static_cast<Label*>(s)->font, f); }
+void* label_color(void* s, SEL) { return static_cast<Label*>(s)->color; }
+void label_setColor(void* s, SEL, void* c) { setObj(&static_cast<Label*>(s)->color, c); }
+long label_align(void* s, SEL) { return static_cast<Label*>(s)->align; }
+void label_setAlign(void* s, SEL, long a) { static_cast<Label*>(s)->align = a; }
+long label_lines(void* s, SEL) { return static_cast<Label*>(s)->lines; }
+void label_setLines(void* s, SEL, long n) { static_cast<Label*>(s)->lines = n; }
+Size label_sizeThatFits(void* s, SEL, Size z) { return labelFit(static_cast<Label*>(s), z.w); }
+void label_sizeToFit(void* s, SEL) {
+    Label* l = static_cast<Label*>(s);
+    Size z = labelFit(l, l->lines == 1 ? 0 : l->frame.w);
+    setFrameInternal(l, {l->frame.x, l->frame.y, z.w, z.h});
+}
+}
+
+// -------------------------------------------------------------------- UIControl --
+
+constexpr uint64_t kTouchDown = 1, kTouchUpInside = 64, kTouchUpOutside = 128, kValueChanged = 4096;
+
+void sendActions(Control* c, uint64_t ev) {
+    // copy: a handler may add or remove targets
+    std::vector<Target> list(c->targets, c->targets + c->nt);
+    for (const Target& t : list) {
+        if (!(t.mask & ev)) continue;
+        if (t.target && t.action) {
+            if (t.action[strlen(t.action) - 1] == ':' ) send(t.target, t.action, c);
+            else send(t.target, t.action);
+        }
+    }
+}
+
+bool insideSlop(View* v, Touch* t) {
+    Point a = absOrigin(v);
+    const double m = 70;
+    return t->x >= a.x - m && t->y >= a.y - m && t->x < a.x + v->frame.w + m && t->y < a.y + v->frame.h + m;
+}
+
+extern "C" {
+void ctl_addTarget(void* s, SEL, void* target, SEL action, unsigned long mask) {
+    Control* c = static_cast<Control*>(s);
+    if (c->nt + 1 > c->capt) {
+        c->capt = c->capt ? c->capt * 2 : 4;
+        c->targets = static_cast<Target*>(std::realloc(c->targets, static_cast<size_t>(c->capt) * sizeof(Target)));
+    }
+    c->targets[c->nt++] = {target, action, mask};
+}
+void ctl_removeTarget(void* s, SEL, void* target, SEL action, unsigned long mask) {
+    Control* c = static_cast<Control*>(s);
+    int64_t w = 0;
+    for (int64_t i = 0; i < c->nt; ++i) {
+        Target t = c->targets[i];
+        if ((!target || t.target == target) && (!action || t.action == action)) t.mask &= ~mask;
+        if (t.mask) c->targets[w++] = t;
+    }
+    c->nt = w;
+}
+void ctl_sendActions(void* s, SEL, unsigned long ev) { sendActions(static_cast<Control*>(s), ev); }
+int ctl_isEnabled(void* s, SEL) { return static_cast<Control*>(s)->enabled; }
+void ctl_setEnabled(void* s, SEL, uint32_t e) { static_cast<Control*>(s)->enabled = B(e); }
+int ctl_isHighlighted(void* s, SEL) { return static_cast<Control*>(s)->highlighted; }
+void ctl_setHighlighted(void* s, SEL, uint32_t e) { static_cast<Control*>(s)->highlighted = B(e); }
+int ctl_isSelected(void* s, SEL) { return static_cast<Control*>(s)->selected; }
+void ctl_setSelected(void* s, SEL, uint32_t e) { static_cast<Control*>(s)->selected = B(e); }
+unsigned long ctl_state(void* s, SEL) {
+    Control* c = static_cast<Control*>(s);
+    return (c->highlighted ? 1 : 0) | (c->enabled ? 0 : 2) | (c->selected ? 4 : 0);
+}
+void ctl_touchesBegan(void* s, SEL, void*, void*) {
+    Control* c = static_cast<Control*>(s);
+    if (!c->enabled) return;
+    c->highlighted = 1;
+    sendActions(c, kTouchDown);
+}
+void ctl_touchesMoved(void* s, SEL, void* touches, void*) {
+    Control* c = static_cast<Control*>(s);
+    Touch* t = static_cast<Touch*>(send<void*>(touches, "anyObject"));
+    if (c->enabled && t) c->highlighted = insideSlop(c, t);
+}
+void ctl_touchesEnded(void* s, SEL, void* touches, void*) {
+    Control* c = static_cast<Control*>(s);
+    Touch* t = static_cast<Touch*>(send<void*>(touches, "anyObject"));
+    const bool was = c->highlighted;
+    c->highlighted = 0;
+    if (!c->enabled) return;
+    retainObj(c);
+    sendActions(c, was && (!t || insideSlop(c, t)) ? kTouchUpInside : kTouchUpOutside);
+    releaseObj(c);
+}
+void ctl_touchesCancelled(void* s, SEL, void*, void*) { static_cast<Control*>(s)->highlighted = 0; }
+
+// -------------------------------------------------------------------- UIButton --
+void* btn_withType(void* cls, SEL, long type) {
+    void* b = send<void*>(send<void*>(cls, "alloc"), "init");
+    Button* bt = static_cast<Button*>(b);
+    bt->type = type;
+    if (type == 0) setObj(&bt->colors[0], newColor(gColor, 1, 1, 1, 1));
+    return autoreleaseObj(b);
+}
+int stateSlot(unsigned long st) { return st == 0 ? 0 : st == 1 ? 1 : -1; }
+void btn_setTitle(void* s, SEL, void* t, unsigned long st) {
+    Button* b = static_cast<Button*>(s);
+    const int i = stateSlot(st);
+    if (i >= 0) setObj(&b->titles[i], t);
+    markLayout(b);
+}
+void* btn_titleFor(void* s, SEL, unsigned long st) {
+    Button* b = static_cast<Button*>(s);
+    const int i = stateSlot(st);
+    return i >= 0 ? b->titles[i] : nullptr;
+}
+void* btn_currentTitle(void* s, SEL) { Button* b = static_cast<Button*>(s); return b->titles[0]; }
+void btn_setColor(void* s, SEL, void* c, unsigned long st) {
+    Button* b = static_cast<Button*>(s);
+    const int i = stateSlot(st);
+    if (i >= 0) setObj(&b->colors[i], c);
+}
+void* btn_colorFor(void* s, SEL, unsigned long st) {
+    Button* b = static_cast<Button*>(s);
+    const int i = stateSlot(st);
+    return i >= 0 ? b->colors[i] : nullptr;
+}
+void* btn_titleLabel(void* s, SEL) { return static_cast<Button*>(s)->label; }
+long btn_type(void* s, SEL) { return static_cast<Button*>(s)->type; }
+Size btn_sizeThatFits(void* s, SEL, Size) {
+    Button* b = static_cast<Button*>(s);
+    Label* l = static_cast<Label*>(b->label);
+    setObj(&l->text, b->titles[0]);
+    Size z = labelFit(l, 0);
+    return {z.w + 16, std::max(30.0, z.h + 12)};
+}
+void btn_sizeToFit(void* s, SEL) {
+    Button* b = static_cast<Button*>(s);
+    Size z = btn_sizeThatFits(s, nullptr, {0, 0});
+    setFrameInternal(b, {b->frame.x, b->frame.y, z.w, z.h});
+}
+}  // extern "C"
+
+// -------------------------------------------------------------- UIScreen / device --
+
+extern "C" {
+void* scr_main(void* cls, SEL) {
+    static void* s = nullptr;
+    if (!s) s = allocInstance(static_cast<Class>(cls));
+    return s;
+}
+Rect scr_bounds(void*, SEL) { return {0, 0, H().widthPt, H().heightPt}; }
+double scr_scale(void*, SEL) { return H().scale; }
+void* dev_current(void* cls, SEL) {
+    static void* d = nullptr;
+    if (!d) d = allocInstance(static_cast<Class>(cls));
+    return d;
+}
+void* dev_systemVersion(void*, SEL) { return nsStringMake("12.0"); }
+void* dev_name(void*, SEL) { return nsStringMake("iPhone"); }
+long dev_idiom(void*, SEL) { return 0; }
+}
+
+// ------------------------------------------------------------ UIViewController --
+
+extern "C" {
+void* vc_init(void* s, SEL) { return s; }
+void* vc_initNib(void* s, SEL, void*, void*) { return s; }
+void vc_loadView(void* s, SEL) {
+    View* v = static_cast<View*>(send<void*>(send<void*>(gView, "alloc"), "initWithFrame:", Rect{0, 0, H().widthPt, H().heightPt}));
+    setObj(&static_cast<VC*>(s)->view, v);
+    releaseObj(v);
+}
+void* vc_view(void* s, SEL) {
+    VC* vc = static_cast<VC*>(s);
+    if (!vc->view) {
+        send(s, "loadView");
+        if (!vc->view) loader::guestFatal("UIViewController loadView did not set a view");
+        vc->loaded = 1;
+        send(s, "viewDidLoad");
+    }
+    return vc->view;
+}
+int vc_isViewLoaded(void* s, SEL) { return static_cast<VC*>(s)->view != nullptr; }
+void vc_setView(void* s, SEL, void* v) { setObj(&static_cast<VC*>(s)->view, v); }
+void* vc_title(void* s, SEL) { return static_cast<VC*>(s)->title; }
+void vc_setTitle(void* s, SEL, void* t) { setObj(&static_cast<VC*>(s)->title, t); }
+void vc_dealloc(void* s, SEL) {
+    VC* vc = static_cast<VC*>(s);
+    setObj(&vc->view, nullptr);
+    setObj(&vc->title, nullptr);
+    nsobjectDealloc(s);
+}
+void vc_noopBool(void*, SEL, uint32_t) {}
+
+// ------------------------------------------------------------------- UIWindow --
+void* win_init(void* s, SEL, Rect f) { applyDefaults(V(s)); V(s)->frame = f; V(s)->hidden = 1; return s; }
+void* win_initScreen(void* s, SEL) { applyDefaults(V(s)); V(s)->frame = {0, 0, H().widthPt, H().heightPt}; V(s)->hidden = 1; return s; }
+void win_installRoot(Window* w) {
+    if (!w->root) return;
+    View* v = V(send<void*>(w->root, "view"));
+    setFrameInternal(v, {0, 0, w->frame.w, w->frame.h});
+    v->autoresize = 18;
+    insertSub(w, v, 0);
+}
+void win_setRoot(void* s, SEL, void* vc) {
+    Window* w = static_cast<Window*>(s);
+    if (w->root) {
+        View* old = V(send<void*>(w->root, "view"));
+        if (old->superview == w) removeSub(old);
+    }
+    setObj(&w->root, vc);
+    win_installRoot(w);
+    if (w->visible && vc) {
+        send(vc, "viewWillAppear:", 0u);
+        send(vc, "viewDidAppear:", 0u);
+    }
+}
+void* win_root(void* s, SEL) { return static_cast<Window*>(s)->root; }
+void win_makeKeyAndVisible(void* s, SEL) {
+    Window* w = static_cast<Window*>(s);
+    w->hidden = 0;
+    view_setHidden(w, nullptr, 0);
+    w->key = 1;
+    if (gAppObj) gAppObj->keyWindow = w;
+    if (!w->visible) {
+        w->visible = 1;
+        if (w->root) {
+            send(w->root, "viewWillAppear:", 0u);
+            send(w->root, "viewDidAppear:", 0u);
+        }
+    }
+}
+int win_isKey(void* s, SEL) { return static_cast<Window*>(s)->key; }
+void* win_screen(void*, SEL) { return scr_main(gScreen, nullptr); }
+
+// ---------------------------------------------------------------- UIApplication --
+void* app_shared(void*, SEL) {
+    if (!gAppObj) {
+        gAppObj = static_cast<App*>(send<void*>(send<void*>(gApp, "alloc"), "init"));
+    }
+    return gAppObj;
+}
+void* app_delegate(void* s, SEL) { return static_cast<App*>(s)->delegate; }
+void app_setDelegate(void* s, SEL, void* d) { setObj(&static_cast<App*>(s)->delegate, d); }
+void* app_keyWindow(void* s, SEL) { return static_cast<App*>(s)->keyWindow; }
+void* app_windows(void*, SEL) { return nsArrayMake(std::vector<void*>(gWindows.begin(), gWindows.end())); }
+long app_state(void*, SEL) { return 0; }
+int app_openURL(void*, SEL, void*) { return 0; }
+}  // extern "C"
+
+// -------------------------------------------------------------------- UITouch ----
+
+extern "C" {
+Point touch_location(void* s, SEL, void* view) {
+    Touch* t = static_cast<Touch*>(s);
+    if (!view) return {t->x, t->y};
+    Point o = absOrigin(V(view));
+    return {t->x - o.x + V(view)->bx, t->y - o.y + V(view)->by};
+}
+void* touch_view(void* s, SEL) { return static_cast<Touch*>(s)->view; }
+long touch_phase(void* s, SEL) { return static_cast<Touch*>(s)->phase; }
+long touch_tapCount(void*, SEL) { return 1; }
+}
+
+// ------------------------------------------------------------------- rendering --
+
+struct DL {
+    std::vector<uint8_t> b;
+    void u8(uint8_t v) { b.push_back(v); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i))); }
+    void f32(double d) { float f = static_cast<float>(d); uint32_t v; std::memcpy(&v, &f, 4); u32(v); }
+};
+
+void renderView(DL& dl, View* v, double ox, double oy, double a) {
+    if (v->hidden || v->alpha < 0.01) return;
+    a *= v->alpha;
+    const double x = ox + v->frame.x, y = oy + v->frame.y, w = v->frame.w, h = v->frame.h;
+    if (v->bg) {
+        if (const uint32_t c = argbOf(v->bg, a); (c >> 24) != 0) {
+            dl.u8(1); dl.f32(x); dl.f32(y); dl.f32(w); dl.f32(h); dl.f32(v->radius); dl.u32(c);
+        }
+    }
+    if (v->borderW > 0 && v->borderColor) {
+        dl.u8(2); dl.f32(x); dl.f32(y); dl.f32(w); dl.f32(h); dl.f32(v->radius); dl.f32(v->borderW); dl.u32(argbOf(v->borderColor, a));
+    }
+    auto text = [&](Label* l, void* str, void* color, double tx, double ty, double tw, double th, double dim) {
+        const std::string s = nsStringValue(str);
+        if (s.empty()) return;
+        const Font* f = static_cast<Font*>(l->font);
+        dl.u8(3); dl.f32(tx); dl.f32(ty); dl.f32(tw); dl.f32(th); dl.f32(f ? f->size : 17);
+        dl.u32(argbOf(color, a * dim));
+        dl.u8(f && f->bold); dl.u8(static_cast<uint8_t>(l->align == 1 ? 1 : l->align == 2 ? 2 : 0));
+        dl.u8(static_cast<uint8_t>(std::min<int64_t>(l->lines, 255))); dl.u8(0);
+        dl.u32(static_cast<uint32_t>(s.size()));
+        dl.b.insert(dl.b.end(), s.begin(), s.end());
+    };
+    if (isKindOf(v, gButton)) {
+        Button* b = static_cast<Button*>(v);
+        Label* l = static_cast<Label*>(b->label);
+        const bool hi = b->highlighted;
+        void* title = (hi && b->titles[1]) ? b->titles[1] : b->titles[0];
+        void* color = (hi && b->colors[1]) ? b->colors[1] : b->colors[0];
+        text(l, title, color, x, y, w, h, (hi && !b->colors[1]) ? 0.4 : (b->enabled ? 1.0 : 0.4));
+    } else if (isKindOf(v, gLabel)) {
+        Label* l = static_cast<Label*>(v);
+        text(l, l->text, l->color, x, y, w, h, 1.0);
+    }
+    const bool clip = v->clips || (v->radius > 0 && v->bg);
+    if (clip) { dl.u8(4); dl.f32(x); dl.f32(y); dl.f32(w); dl.f32(h); dl.f32(v->radius); }
+    for (int64_t i = 0; i < v->nsubs; ++i) renderView(dl, V(v->subs[i]), x - v->bx, y - v->by, a);
+    if (clip) dl.u8(5);
+}
+
+void layoutTree(View* v, int depth = 0) {
+    if (depth > 200) return;
+    if (v->needsLayout) {
+        v->needsLayout = 0;
+        retainObj(v);
+        send(v, "layoutSubviews");
+        releaseObj(v);
+    }
+    for (int64_t i = 0; i < v->nsubs; ++i) layoutTree(V(v->subs[i]), depth + 1);
+}
+
+void publishFrame() {
+    for (size_t i = 0; i < gWindows.size(); ++i) layoutTree(gWindows[i]);
+    DL dl;
+    dl.u32(0x4C444C49); dl.u32(1); dl.f32(H().widthPt); dl.f32(H().heightPt);
+    for (View* w : gWindows) renderView(dl, w, 0, 0, 1.0);
+    Host& h = H();
+    {
+        std::lock_guard<std::mutex> lk(h.mu);
+        if (h.seq != 0 && h.frame == dl.b) return;
+        h.frame = std::move(dl.b);
+        ++h.seq;
+    }
+    h.frameCv.notify_all();
+}
+
+// ----------------------------------------------------------------- touch dispatch --
+
+void handleTouch(int phase, double x, double y) {
+    if (!gEventObj) gEventObj = allocInstance(gEvent);
+    Point p{x, y};
+    if (phase == ui::kTouchBegan) {
+        if (gTouchView) { releaseObj(gTouchView); gTouchView = nullptr; }
+        for (size_t i = gWindows.size(); i-- > 0;) {
+            View* w = gWindows[i];
+            Point wp{x - w->frame.x, y - w->frame.y};
+            if (void* hit = send<void*>(w, "hitTest:withEvent:", wp, gEventObj)) { gTouchView = retainObj(hit); break; }
+        }
+        (void)p;
+    }
+    if (!gTouchView) return;
+    Touch* t = static_cast<Touch*>(allocInstance(gTouch));
+    t->x = x; t->y = y; t->view = V(gTouchView); t->phase = phase;
+    void* set = nsArrayMake({t});
+    releaseObj(t);
+    const char* sel = phase == ui::kTouchBegan ? "touchesBegan:withEvent:" : phase == ui::kTouchMoved ? "touchesMoved:withEvent:"
+                    : phase == ui::kTouchEnded ? "touchesEnded:withEvent:" : "touchesCancelled:withEvent:";
+    send(gTouchView, sel, set, gEventObj);
+    if (phase == ui::kTouchEnded || phase == ui::kTouchCancelled) { releaseObj(gTouchView); gTouchView = nullptr; }
+}
+
+// ----------------------------------------------------------- event loop / main --
+
+int runLoop() {
+    Host& h = H();
+    publishFrame();
+    std::unique_lock<std::mutex> lk(h.mu);
+    while (!h.quit) {
+        const int64_t now = nowNs();
+        std::vector<Event> evs(h.events.begin(), h.events.end());
+        h.events.clear();
+        std::vector<Task> due;
+        int64_t next = now + 3600LL * 1000000000LL;
+        for (size_t i = 0; i < h.tasks.size();) {
+            if (h.tasks[i].due <= now) { due.push_back(std::move(h.tasks[i])); h.tasks.erase(h.tasks.begin() + static_cast<long>(i)); }
+            else { next = std::min(next, h.tasks[i].due); ++i; }
+        }
+        if (evs.empty() && due.empty()) {
+            h.cv.wait_for(lk, std::chrono::nanoseconds(next - now));
+            continue;
+        }
+        std::sort(due.begin(), due.end(), [](const Task& a, const Task& b) { return a.due != b.due ? a.due < b.due : a.seq < b.seq; });
+        lk.unlock();
+        void* pool = poolPush();
+        for (const Event& e : evs) handleTouch(e.phase, e.x, e.y);
+        for (Task& t : due) t.fn();
+        publishFrame();
+        poolPop(pool);
+        lk.lock();
+    }
+    return h.quitCode;
+}
+
+extern "C" int ilayer_UIApplicationMain(int, char**, void* principal, void* delegateName) {
+    Host& h = H();
+    loader::setGuestInteractive(true);
+    {
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.running = true;
+    }
+    void* pool = poolPush();
+    if (principal) {
+        Class pc = lookUpClass(nsStringValue(principal));
+        if (pc && !gAppObj) gAppObj = static_cast<App*>(send<void*>(send<void*>(pc, "alloc"), "init"));
+    }
+    App* app = static_cast<App*>(app_shared(nullptr, nullptr));
+    if (delegateName) {
+        Class dc = lookUpClass(nsStringValue(delegateName));
+        if (!dc) loader::guestFatal("UIApplicationMain: unknown delegate class " + nsStringValue(delegateName));
+        void* d = send<void*>(send<void*>(dc, "alloc"), "init");
+        setObj(&app->delegate, d);
+        releaseObj(d);
+    }
+    if (void* d = app->delegate) {
+        if (responds(d, "application:didFinishLaunchingWithOptions:")) send<int>(d, "application:didFinishLaunchingWithOptions:", app, nullptr);
+        if (responds(d, "applicationDidBecomeActive:")) send(d, "applicationDidBecomeActive:", app);
+    }
+    poolPop(pool);
+    const int code = runLoop();
+    {
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.running = false;
+    }
+    loader::setGuestInteractive(false);
+    return code;
+}
+
+// ------------------------------------------------------- dispatch / timers (main thread) --
+
+extern "C" {
+char g_dispatchMainQ[128];
+char g_dispatchOtherQ[128];
+void* d_main_queue() { return g_dispatchMainQ; }
+void* d_global_queue(long, unsigned long) { return g_dispatchOtherQ; }
+void* d_queue_create(const char*, void*) { return g_dispatchOtherQ; }
+void d_noop(void*) {}
+void d_async(void*, void* blk) {
+    void* b = blockRetain(blk);
+    postTask(0, [b] { callBlock(b); blockRelease(b); });
+}
+void d_sync(void*, void* blk) { callBlock(blk); }
+uint64_t d_time(uint64_t when, int64_t delta) {
+    const uint64_t base = when ? when : static_cast<uint64_t>(nowNs());
+    return base + static_cast<uint64_t>(delta);
+}
+void d_after(uint64_t when, void*, void* blk) {
+    void* b = blockRetain(blk);
+    const double delay = (static_cast<double>(when) - static_cast<double>(nowNs())) / 1e9;
+    postTask(delay, [b] { callBlock(b); blockRelease(b); });
+}
+void d_once(long* pred, void* blk) {
+    if (*pred) return;
+    *pred = -1;
+    callBlock(blk);
+}
+}
+
+void fireTimer(Timer* t) {
+    if (t->valid) {
+        if (t->block) reinterpret_cast<void (*)(void*, void*)>(*reinterpret_cast<void**>(static_cast<char*>(t->block) + 16))(t->block, t);
+        else if (t->target && t->sel) {
+            if (t->sel[std::strlen(t->sel) - 1] == ':') send(t->target, t->sel, static_cast<void*>(t));
+            else send(t->target, t->sel);
+        }
+    }
+    if (t->valid && t->repeats) postTask(t->interval, [t] { fireTimer(t); });
+    else { t->valid = 0; releaseObj(t); }
+}
+Timer* scheduleTimer(double interval, int repeats) {
+    Timer* t = static_cast<Timer*>(allocInstance(gTimer));  // reference owned by the schedule
+    t->interval = interval < 0.001 ? 0.001 : interval;
+    t->repeats = repeats;
+    t->valid = 1;
+    postTask(t->interval, [t] { fireTimer(t); });
+    return t;
+}
+
+extern "C" {
+void* timer_scheduled(void*, SEL, double i, void* target, SEL sel, void* info, uint32_t rep) {
+    Timer* t = scheduleTimer(i, B(rep));
+    setObj(&t->target, target);
+    t->sel = sel;
+    setObj(&t->userInfo, info);
+    return t;
+}
+void* timer_scheduledBlock(void*, SEL, double i, uint32_t rep, void* blk) {
+    Timer* t = scheduleTimer(i, B(rep));
+    t->block = blockRetain(blk);
+    return t;
+}
+void timer_invalidate(void* s, SEL) { static_cast<Timer*>(s)->valid = 0; }
+int timer_isValid(void* s, SEL) { return static_cast<Timer*>(s)->valid; }
+void* timer_userInfo(void* s, SEL) { return static_cast<Timer*>(s)->userInfo; }
+void timer_dealloc(void* s, SEL) {
+    Timer* t = static_cast<Timer*>(s);
+    setObj(&t->target, nullptr);
+    setObj(&t->userInfo, nullptr);
+    if (t->block) { blockRelease(t->block); t->block = nullptr; }
+    nsobjectDealloc(s);
+}
+void* nso_performAfter(void* self, SEL, SEL sel, void* arg, double delay) {
+    retainObj(self);
+    if (arg) retainObj(arg);
+    postTask(delay, [self, sel, arg] {
+        if (sel[std::strlen(sel) - 1] == ':') send(self, sel, arg);
+        else send(self, sel);
+        if (arg) releaseObj(arg);
+        releaseObj(self);
+    });
+    return nullptr;
+}
+
+// ---------------------------------------------------------------- Core Graphics ----
+Rect cg_rectMake(double x, double y, double w, double h) { return {x, y, w, h}; }
+Point cg_pointMake(double x, double y) { return {x, y}; }
+Size cg_sizeMake(double w, double h) { return {w, h}; }
+double cg_minX(Rect r) { return r.x; }
+double cg_minY(Rect r) { return r.y; }
+double cg_maxX(Rect r) { return r.x + r.w; }
+double cg_maxY(Rect r) { return r.y + r.h; }
+double cg_midX(Rect r) { return r.x + r.w / 2; }
+double cg_midY(Rect r) { return r.y + r.h / 2; }
+double cg_width(Rect r) { return r.w; }
+double cg_height(Rect r) { return r.h; }
+int cg_equal(Rect a, Rect b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
+int cg_contains(Rect r, Point p) { return p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h; }
+Rect cg_inset(Rect r, double dx, double dy) { return {r.x + dx, r.y + dy, r.w - 2 * dx, r.h - 2 * dy}; }
+std::string num(double v) { char b[32]; std::snprintf(b, sizeof b, "%g", v); return b; }
+void* ns_fromRect(Rect r) { return nsStringMake("{{" + num(r.x) + ", " + num(r.y) + "}, {" + num(r.w) + ", " + num(r.h) + "}}"); }
+void* ns_fromPoint(Point p) { return nsStringMake("{" + num(p.x) + ", " + num(p.y) + "}"); }
+void* ns_fromSize(Size s) { return nsStringMake("{" + num(s.w) + ", " + num(s.h) + "}"); }
+}
+
+// ---------------------------------------------------------------------- setup ----
+
+void defineAll() {
+    Class nso = lookUpClass("NSObject");
+    addNativeMethod(nso, "performSelector:withObject:afterDelay:", P(nso_performAfter));
+
+    Class resp = defineNativeClass("UIResponder", nso, sizeof(void*));
+    gColor = defineNativeClass("UIColor", nso, sizeof(Color));
+    gFont = defineNativeClass("UIFont", nso, sizeof(Font));
+    gView = defineNativeClass("UIView", resp, sizeof(View));
+    gLabel = defineNativeClass("UILabel", gView, sizeof(Label));
+    gControl = defineNativeClass("UIControl", gView, sizeof(Control));
+    gButton = defineNativeClass("UIButton", gControl, sizeof(Button));
+    gWindow = defineNativeClass("UIWindow", gView, sizeof(Window));
+    gVC = defineNativeClass("UIViewController", resp, sizeof(VC));
+    gApp = defineNativeClass("UIApplication", resp, sizeof(App));
+    gScreen = defineNativeClass("UIScreen", nso, sizeof(void*));
+    gDevice = defineNativeClass("UIDevice", nso, sizeof(void*));
+    gTouch = defineNativeClass("UITouch", nso, sizeof(Touch));
+    gEvent = defineNativeClass("UIEvent", nso, sizeof(void*));
+    gLayer = defineNativeClass("CALayer", nso, sizeof(Layer));
+    gTimer = defineNativeClass("NSTimer", nso, sizeof(Timer));
+
+    // UIColor
+    Class cm = gColor;
+    addNativeClassMethod(cm, "colorWithRed:green:blue:alpha:", P(col_rgba));
+    addNativeClassMethod(cm, "colorWithWhite:alpha:", P(col_white));
+    registerColorGetters<0>(cm->isa);
+    addNativeMethod(cm, "CGColor", P(col_self));
+    addNativeMethod(cm, "copy", P(col_self));
+    addNativeMethod(cm, "colorWithAlphaComponent:", P(col_withAlpha));
+    addNativeMethod(cm, "alphaComponent", P(col_alpha));
+
+    // UIFont
+    addNativeClassMethod(gFont, "systemFontOfSize:", P(font_system));
+    addNativeClassMethod(gFont, "italicSystemFontOfSize:", P(font_system));
+    addNativeClassMethod(gFont, "boldSystemFontOfSize:", P(font_bold));
+    addNativeClassMethod(gFont, "systemFontOfSize:weight:", P(font_weight));
+    addNativeClassMethod(gFont, "fontWithName:size:", P(font_named));
+    addNativeClassMethod(gFont, "preferredFontForTextStyle:", P(font_preferred));
+    addNativeMethod(gFont, "pointSize", P(font_size));
+    addNativeMethod(gFont, "lineHeight", P(font_lineHeight));
+
+    // UIView
+    Class v = gView;
+    addNativeMethod(v, "init", P(view_init));
+    addNativeMethod(v, "initWithFrame:", P(view_initWithFrame));
+    addNativeMethod(v, "dealloc", P(view_dealloc));
+    addNativeMethod(v, "frame", P(view_frame));
+    addNativeMethod(v, "setFrame:", P(view_setFrame));
+    addNativeMethod(v, "bounds", P(view_bounds));
+    addNativeMethod(v, "setBounds:", P(view_setBounds));
+    addNativeMethod(v, "center", P(view_center));
+    addNativeMethod(v, "setCenter:", P(view_setCenter));
+    addNativeMethod(v, "backgroundColor", P(view_bg));
+    addNativeMethod(v, "setBackgroundColor:", P(view_setBg));
+    addNativeMethod(v, "alpha", P(view_alpha));
+    addNativeMethod(v, "setAlpha:", P(view_setAlpha));
+    addNativeMethod(v, "isHidden", P(view_isHidden));
+    addNativeMethod(v, "setHidden:", P(view_setHidden));
+    addNativeMethod(v, "tag", P(view_tag));
+    addNativeMethod(v, "setTag:", P(view_setTag));
+    addNativeMethod(v, "clipsToBounds", P(view_clips));
+    addNativeMethod(v, "setClipsToBounds:", P(view_setClips));
+    addNativeMethod(v, "isUserInteractionEnabled", P(view_interaction));
+    addNativeMethod(v, "setUserInteractionEnabled:", P(view_setInteraction));
+    addNativeMethod(v, "autoresizingMask", P(view_autoresize));
+    addNativeMethod(v, "setAutoresizingMask:", P(view_setAutoresize));
+    addNativeMethod(v, "superview", P(view_superview));
+    addNativeMethod(v, "subviews", P(view_subviews));
+    addNativeMethod(v, "window", P(view_window));
+    addNativeMethod(v, "addSubview:", P(view_addSubview));
+    addNativeMethod(v, "removeFromSuperview", P(view_removeFromSuperview));
+    addNativeMethod(v, "insertSubview:atIndex:", P(view_insertAt));
+    addNativeMethod(v, "insertSubview:aboveSubview:", P(view_insertAbove));
+    addNativeMethod(v, "insertSubview:belowSubview:", P(view_insertBelow));
+    addNativeMethod(v, "bringSubviewToFront:", P(view_toFront));
+    addNativeMethod(v, "sendSubviewToBack:", P(view_toBack));
+    addNativeMethod(v, "viewWithTag:", P(view_viewWithTag));
+    addNativeMethod(v, "setNeedsLayout", P(view_setNeedsLayout));
+    addNativeMethod(v, "layoutIfNeeded", P(view_layoutIfNeeded));
+    addNativeMethod(v, "layoutSubviews", P(view_noop));
+    addNativeMethod(v, "setNeedsDisplay", P(view_noop));
+    addNativeMethod(v, "didMoveToSuperview", P(view_noop));
+    addNativeMethod(v, "sizeToFit", P(view_sizeToFit));
+    addNativeMethod(v, "sizeThatFits:", P(view_sizeThatFits));
+    addNativeMethod(v, "convertPoint:toView:", P(view_convertTo));
+    addNativeMethod(v, "convertPoint:fromView:", P(view_convertFrom));
+    addNativeMethod(v, "pointInside:withEvent:", P(view_pointInside));
+    addNativeMethod(v, "hitTest:withEvent:", P(view_hitTest));
+    addNativeMethod(v, "touchesBegan:withEvent:", P(view_touchesBegan));
+    addNativeMethod(v, "touchesMoved:withEvent:", P(view_touchesMoved));
+    addNativeMethod(v, "touchesEnded:withEvent:", P(view_touchesEnded));
+    addNativeMethod(v, "touchesCancelled:withEvent:", P(view_touchesCancelled));
+    addNativeMethod(v, "layer", P(view_layer));
+    addNativeMethod(v, "setOpaque:", P(view_noopInt));
+    addNativeMethod(v, "setContentMode:", P(view_noopInt));
+    addNativeMethod(v, "setMultipleTouchEnabled:", P(view_noopInt));
+    addNativeMethod(v, "setTranslatesAutoresizingMaskIntoConstraints:", P(view_noopInt));
+    addNativeMethod(v, "setTintColor:", P(view_noopArg));
+    addNativeClassMethod(v, "animateWithDuration:animations:", P(view_animate1));
+    addNativeClassMethod(v, "animateWithDuration:animations:completion:", P(view_animate2));
+    addNativeClassMethod(v, "animateWithDuration:delay:options:animations:completion:", P(view_animate4));
+
+    Class l = gLayer;
+    addNativeMethod(l, "cornerRadius", P(layer_radius));
+    addNativeMethod(l, "setCornerRadius:", P(layer_setRadius));
+    addNativeMethod(l, "borderWidth", P(layer_borderW));
+    addNativeMethod(l, "setBorderWidth:", P(layer_setBorderW));
+    addNativeMethod(l, "borderColor", P(layer_borderColor));
+    addNativeMethod(l, "setBorderColor:", P(layer_setBorderColor));
+    addNativeMethod(l, "masksToBounds", P(layer_masks));
+    addNativeMethod(l, "setMasksToBounds:", P(layer_setMasks));
+    addNativeMethod(l, "setShadowColor:", P(layer_noop));
+    addNativeMethod(l, "setShadowOffset:", P(view_noopDouble));
+    addNativeMethod(l, "setShadowOpacity:", P(view_noopDouble));
+    addNativeMethod(l, "setShadowRadius:", P(view_noopDouble));
+
+    // UILabel
+    Class lb = gLabel;
+    addNativeMethod(lb, "text", P(label_text));
+    addNativeMethod(lb, "setText:", P(label_setText));
+    addNativeMethod(lb, "font", P(label_font));
+    addNativeMethod(lb, "setFont:", P(label_setFont));
+    addNativeMethod(lb, "textColor", P(label_color));
+    addNativeMethod(lb, "setTextColor:", P(label_setColor));
+    addNativeMethod(lb, "textAlignment", P(label_align));
+    addNativeMethod(lb, "setTextAlignment:", P(label_setAlign));
+    addNativeMethod(lb, "numberOfLines", P(label_lines));
+    addNativeMethod(lb, "setNumberOfLines:", P(label_setLines));
+    addNativeMethod(lb, "setLineBreakMode:", P(view_noopInt));
+    addNativeMethod(lb, "setAdjustsFontSizeToFitWidth:", P(view_noopInt));
+    addNativeMethod(lb, "sizeThatFits:", P(label_sizeThatFits));
+    addNativeMethod(lb, "sizeToFit", P(label_sizeToFit));
+
+    // UIControl / UIButton
+    Class c = gControl;
+    addNativeMethod(c, "addTarget:action:forControlEvents:", P(ctl_addTarget));
+    addNativeMethod(c, "removeTarget:action:forControlEvents:", P(ctl_removeTarget));
+    addNativeMethod(c, "sendActionsForControlEvents:", P(ctl_sendActions));
+    addNativeMethod(c, "isEnabled", P(ctl_isEnabled));
+    addNativeMethod(c, "setEnabled:", P(ctl_setEnabled));
+    addNativeMethod(c, "isHighlighted", P(ctl_isHighlighted));
+    addNativeMethod(c, "setHighlighted:", P(ctl_setHighlighted));
+    addNativeMethod(c, "isSelected", P(ctl_isSelected));
+    addNativeMethod(c, "setSelected:", P(ctl_setSelected));
+    addNativeMethod(c, "state", P(ctl_state));
+    addNativeMethod(c, "touchesBegan:withEvent:", P(ctl_touchesBegan));
+    addNativeMethod(c, "touchesMoved:withEvent:", P(ctl_touchesMoved));
+    addNativeMethod(c, "touchesEnded:withEvent:", P(ctl_touchesEnded));
+    addNativeMethod(c, "touchesCancelled:withEvent:", P(ctl_touchesCancelled));
+    Class b = gButton;
+    addNativeClassMethod(b, "buttonWithType:", P(btn_withType));
+    addNativeMethod(b, "setTitle:forState:", P(btn_setTitle));
+    addNativeMethod(b, "titleForState:", P(btn_titleFor));
+    addNativeMethod(b, "currentTitle", P(btn_currentTitle));
+    addNativeMethod(b, "setTitleColor:forState:", P(btn_setColor));
+    addNativeMethod(b, "titleColorForState:", P(btn_colorFor));
+    addNativeMethod(b, "titleLabel", P(btn_titleLabel));
+    addNativeMethod(b, "buttonType", P(btn_type));
+    addNativeMethod(b, "sizeThatFits:", P(btn_sizeThatFits));
+    addNativeMethod(b, "sizeToFit", P(btn_sizeToFit));
+    addNativeMethod(b, "setImage:forState:", P(view_noopArg));  // no UIImage yet: accepted and ignored
+    addNativeMethod(b, "setBackgroundImage:forState:", P(view_noopArg));
+
+    // UIViewController
+    Class vc = gVC;
+    addNativeMethod(vc, "init", P(vc_init));
+    addNativeMethod(vc, "initWithNibName:bundle:", P(vc_initNib));
+    addNativeMethod(vc, "loadView", P(vc_loadView));
+    addNativeMethod(vc, "view", P(vc_view));
+    addNativeMethod(vc, "setView:", P(vc_setView));
+    addNativeMethod(vc, "isViewLoaded", P(vc_isViewLoaded));
+    addNativeMethod(vc, "title", P(vc_title));
+    addNativeMethod(vc, "setTitle:", P(vc_setTitle));
+    addNativeMethod(vc, "viewDidLoad", P(view_noop));
+    addNativeMethod(vc, "viewWillAppear:", P(vc_noopBool));
+    addNativeMethod(vc, "viewDidAppear:", P(vc_noopBool));
+    addNativeMethod(vc, "viewWillDisappear:", P(vc_noopBool));
+    addNativeMethod(vc, "viewDidDisappear:", P(vc_noopBool));
+    addNativeMethod(vc, "dealloc", P(vc_dealloc));
+
+    // UIWindow / UIApplication / UIScreen / UIDevice / UITouch
+    Class w = gWindow;
+    addNativeMethod(w, "initWithFrame:", P(win_init));
+    addNativeMethod(w, "init", P(win_initScreen));
+    addNativeMethod(w, "setRootViewController:", P(win_setRoot));
+    addNativeMethod(w, "rootViewController", P(win_root));
+    addNativeMethod(w, "makeKeyAndVisible", P(win_makeKeyAndVisible));
+    addNativeMethod(w, "isKeyWindow", P(win_isKey));
+    addNativeMethod(w, "screen", P(win_screen));
+    addNativeMethod(w, "setWindowLevel:", P(view_noopDouble));
+    Class a = gApp;
+    addNativeClassMethod(a, "sharedApplication", P(app_shared));
+    addNativeMethod(a, "delegate", P(app_delegate));
+    addNativeMethod(a, "setDelegate:", P(app_setDelegate));
+    addNativeMethod(a, "keyWindow", P(app_keyWindow));
+    addNativeMethod(a, "windows", P(app_windows));
+    addNativeMethod(a, "applicationState", P(app_state));
+    addNativeMethod(a, "openURL:", P(app_openURL));
+    addNativeMethod(a, "setStatusBarStyle:", P(view_noopInt));
+    addNativeMethod(a, "setStatusBarHidden:", P(view_noopInt));
+    addNativeMethod(a, "setIdleTimerDisabled:", P(view_noopInt));
+    addNativeClassMethod(gScreen, "mainScreen", P(scr_main));
+    addNativeMethod(gScreen, "bounds", P(scr_bounds));
+    addNativeMethod(gScreen, "applicationFrame", P(scr_bounds));
+    addNativeMethod(gScreen, "scale", P(scr_scale));
+    addNativeMethod(gScreen, "nativeScale", P(scr_scale));
+    addNativeClassMethod(gDevice, "currentDevice", P(dev_current));
+    addNativeMethod(gDevice, "systemVersion", P(dev_systemVersion));
+    addNativeMethod(gDevice, "name", P(dev_name));
+    addNativeMethod(gDevice, "model", P(dev_name));
+    addNativeMethod(gDevice, "userInterfaceIdiom", P(dev_idiom));
+    addNativeMethod(gTouch, "locationInView:", P(touch_location));
+    addNativeMethod(gTouch, "view", P(touch_view));
+    addNativeMethod(gTouch, "phase", P(touch_phase));
+    addNativeMethod(gTouch, "tapCount", P(touch_tapCount));
+
+    // NSTimer
+    addNativeClassMethod(gTimer, "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", P(timer_scheduled));
+    addNativeClassMethod(gTimer, "scheduledTimerWithTimeInterval:repeats:block:", P(timer_scheduledBlock));
+    addNativeMethod(gTimer, "invalidate", P(timer_invalidate));
+    addNativeMethod(gTimer, "isValid", P(timer_isValid));
+    addNativeMethod(gTimer, "userInfo", P(timer_userInfo));
+    addNativeMethod(gTimer, "dealloc", P(timer_dealloc));
+}
+
+const Rect kRectZero{0, 0, 0, 0};
+const Point kPointZero{0, 0};
+const Size kSizeZero{0, 0};
+const double kWeights[] = {-0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62};
+
+}  // namespace
+
+void publishFrameForTests() { publishFrame(); }
+void initUIKit() { defineAll(); }
+
+void* uikitResolve(const std::string& s) {
+    if (s == "_UIApplicationMain") return P(ilayer_UIApplicationMain);
+    if (s == "__dispatch_main_q") return g_dispatchMainQ;
+    if (s == "_dispatch_get_main_queue") return P(d_main_queue);
+    if (s == "_dispatch_get_global_queue") return P(d_global_queue);
+    if (s == "_dispatch_queue_create") return P(d_queue_create);
+    if (s == "_dispatch_retain" || s == "_dispatch_release") return P(d_noop);
+    if (s == "_dispatch_async") return P(d_async);
+    if (s == "_dispatch_sync") return P(d_sync);
+    if (s == "_dispatch_time") return P(d_time);
+    if (s == "_dispatch_after") return P(d_after);
+    if (s == "_dispatch_once") return P(d_once);
+    if (s == "_CGRectMake") return P(cg_rectMake);
+    if (s == "_CGPointMake") return P(cg_pointMake);
+    if (s == "_CGSizeMake") return P(cg_sizeMake);
+    if (s == "_CGRectGetMinX") return P(cg_minX);
+    if (s == "_CGRectGetMinY") return P(cg_minY);
+    if (s == "_CGRectGetMaxX") return P(cg_maxX);
+    if (s == "_CGRectGetMaxY") return P(cg_maxY);
+    if (s == "_CGRectGetMidX") return P(cg_midX);
+    if (s == "_CGRectGetMidY") return P(cg_midY);
+    if (s == "_CGRectGetWidth") return P(cg_width);
+    if (s == "_CGRectGetHeight") return P(cg_height);
+    if (s == "_CGRectEqualToRect") return P(cg_equal);
+    if (s == "_CGRectContainsPoint") return P(cg_contains);
+    if (s == "_CGRectInset") return P(cg_inset);
+    if (s == "_NSStringFromCGRect") return P(ns_fromRect);
+    if (s == "_NSStringFromCGPoint") return P(ns_fromPoint);
+    if (s == "_NSStringFromCGSize") return P(ns_fromSize);
+    if (s == "_CGRectZero") return const_cast<Rect*>(&kRectZero);
+    if (s == "_CGPointZero") return const_cast<Point*>(&kPointZero);
+    if (s == "_CGSizeZero") return const_cast<Size*>(&kSizeZero);
+    static const char* const kWeightNames[] = {"UltraLight", "Thin", "Light", "Regular", "Medium", "Semibold", "Bold", "Heavy", "Black"};
+    for (size_t i = 0; i < 9; ++i)
+        if (s == std::string("_UIFontWeight") + kWeightNames[i]) return const_cast<double*>(&kWeights[i]);
+    return nullptr;
+}
+
+}  // namespace ilayer::objc::detail
+
+// ----------------------------------------------------------------- host side --
+
+namespace ilayer::ui {
+using objc::detail::H;
+
+void hostReset() {
+    // Views of an unloaded program are leaked on purpose: releasing them could call its code.
+    objc::detail::gWindows.clear();
+    objc::detail::gAppObj = nullptr;
+    objc::detail::gTouchView = nullptr;
+    auto& h = H();
+    std::lock_guard<std::mutex> lk(h.mu);
+    h.events.clear();
+    h.tasks.clear();
+    h.quit = false;
+    h.running = false;
+    h.frame.clear();
+    h.seq = 0;
+}
+void setScreenPixels(int w, int hpx) {
+    auto& h = H();
+    std::lock_guard<std::mutex> lk(h.mu);
+    if (w <= 0 || hpx <= 0) return;
+    h.widthPt = 390;
+    h.scale = w / 390.0;
+    h.heightPt = std::floor(hpx / h.scale);
+}
+bool isRunning() {
+    auto& h = H();
+    std::lock_guard<std::mutex> lk(h.mu);
+    return h.running;
+}
+bool copyFrame(uint64_t after, std::vector<uint8_t>* out, uint64_t* seq) {
+    auto& h = H();
+    std::lock_guard<std::mutex> lk(h.mu);
+    if (h.seq <= after) return false;
+    *out = h.frame;
+    *seq = h.seq;
+    return true;
+}
+bool waitForFrame(uint64_t after, int timeoutMs) {
+    auto& h = H();
+    std::unique_lock<std::mutex> lk(h.mu);
+    return h.frameCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return h.seq > after; });
+}
+void postTouch(int phase, double x, double y) {
+    auto& h = H();
+    {
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.events.push_back({0, phase, x, y});
+    }
+    h.cv.notify_all();
+}
+void postQuit(int code) {
+    auto& h = H();
+    {
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.quit = true;
+        h.quitCode = code;
+    }
+    h.cv.notify_all();
+}
+void renderNow() { objc::detail::publishFrameForTests(); }
+
+}  // namespace ilayer::ui

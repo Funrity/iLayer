@@ -1,6 +1,10 @@
 #include "selftest.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <sys/auxv.h>
@@ -9,6 +13,7 @@
 #include "../analysis/bytes.h"
 #include "../analysis/macho_peek.h"
 #include "../objc/objc_runtime.h"
+#include "../ui/ui_host.h"
 #include "libsystem_shim.h"
 #include "loader.h"
 #include "runner.h"
@@ -154,6 +159,81 @@ SelfTestCase runObjcCase(const std::string& name, const uint8_t (&image)[N], con
     return tc;
 }
 
+
+bool frameHas(const std::vector<uint8_t>& f, const char* text) {
+    return std::search(f.begin(), f.end(), text, text + std::strlen(text)) != f.end();
+}
+
+// A small UIKit app: runs UIApplicationMain on the guest thread while this thread acts as the screen.
+SelfTestCase runUiKitCase() {
+    SelfTestCase tc;
+    tc.name = "UIKit: window, label, button, touch, ivar sliding";
+    Check ck{tc};
+    MemorySource src(std::vector<uint8_t>(fixtures::k_uikit_app, fixtures::k_uikit_app + sizeof(fixtures::k_uikit_app)));
+    const analysis::MachOInfo info = analysis::peekMachO(src);
+    if (!info.valid || !info.preferred()) {
+        tc.lines.push_back("FAIL  the embedded image is not a valid Mach-O");
+        return tc;
+    }
+    LibSystemShim libsys;
+    objc::ObjcShim objcShim;
+    objc::CompositeResolver resolver({&libsys, &objcShim});
+    objc::ImageSummary sum;
+    std::string err;
+    auto img = loadImage(src, *info.preferred(), resolver, &err, [&](LoadedImage& li, std::string& e) { return objc::registerImage(li, &sum, &e); });
+    if (!img) {
+        tc.lines.push_back("FAIL  load: " + err);
+        return tc;
+    }
+    ck.expect(img->unresolved().empty(), "every import was resolved");
+    ck.expect(sum.classes >= 3, "classes were registered (" + std::to_string(sum.classes) + ")");
+    if (!canExecuteGuestCode()) {
+        tc.lines.push_back("info  execution skipped: this host cannot run ARM64 code");
+        tc.passed = ck.ok;
+        return tc;
+    }
+    tc.executed = true;
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    std::atomic<bool> done{false};
+    RunResult r;
+    std::thread guest([&] {
+        r = runMain(*img, {"uikit"});
+        done = true;
+    });
+    auto waitUntil = [&](auto pred, int ms) {
+        for (int i = 0; i < ms / 10 && !done; ++i) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return pred();
+    };
+    std::vector<uint8_t> frame;
+    uint64_t seq = 0;
+    auto latest = [&] { ui::copyFrame(0, &frame, &seq); return true; };
+    const bool first = waitUntil([&] { return ui::copyFrame(0, &frame, &seq); }, 8000);
+    ck.expect(first, "the app drew its first frame");
+    if (first) {
+        ck.expect(frameHas(frame, "Hello from iOS"), "the label text is in the frame");
+        ck.expect(frameHas(frame, "Tap me"), "the button title is in the frame");
+        ck.expect(frameHas(frame, "Badge"), "the custom view subclass drew its child");
+        ui::postTouch(ui::kTouchBegan, 60, 140);
+        ui::postTouch(ui::kTouchEnded, 60, 140);
+        const bool tapped = waitUntil([&] { latest(); return frameHas(frame, "Count: 1"); }, 5000);
+        ck.expect(tapped, "the button action ran and updated the label");
+        ck.expect(frameHas(frame, "layouts: 1"), "the subclass layoutSubviews ran (ivars intact)");
+    }
+    ui::postQuit(42);
+    guest.join();
+    ui::hostReset();
+    ck.expect(r.started && r.completed && !r.crashed, "the program finished" + (r.crashed ? ": " + r.crash : std::string()));
+    ck.expect(r.exitCode == 42, "main returned 42 (got " + std::to_string(r.exitCode) + ")");
+    ck.expect(r.output.find("uikit ok") != std::string::npos && r.output.find("tapped") != std::string::npos, "program output has both messages");
+    if (!r.output.empty()) tc.lines.push_back("info  program output: " + r.output);
+    tc.passed = ck.ok;
+    return tc;
+}
+
 std::string jsonEscape(const std::string& s) {
     std::string o;
     for (unsigned char ch : s) {
@@ -192,6 +272,7 @@ SelfTestResult runLoaderSelfTest() {
     r.cases.push_back(runObjcCase("Objective-C runtime, manual retain/release", fixtures::k_objc_mrc, "objc mrc ok"));
     r.cases.push_back(runObjcCase("Objective-C runtime, ARC", fixtures::k_objc_arc, "objc arc ok"));
     r.cases.push_back(runObjcCase("Foundation: strings, collections, blocks, NSLog", fixtures::k_foundation, "foundation ok"));
+    r.cases.push_back(runUiKitCase());
     r.cases.push_back(runObjcCase("arm64e: PAuth instructions rewritten", fixtures::k_arm64e_pac, "arm64e ok", 0, true));
     r.allPassed = true;
     for (const auto& c : r.cases) r.allPassed = r.allPassed && c.passed;
