@@ -51,7 +51,7 @@ void testSelfTest() {
     const SelfTestResult r = runLoaderSelfTest();
     if (!r.allPassed) std::fputs(r.toText().c_str(), stderr);
     CHECK(r.allPassed);
-    CHECK(r.cases.size() == 8);
+    CHECK(r.cases.size() == 9);
     CHECK(r.toJson().find("\"allPassed\":true") != std::string::npos);
 }
 
