@@ -33,6 +33,7 @@ struct ClassInfo {
     std::vector<void*> protocols;          // protocol_t* adopted directly
     bool initialized = false;
     bool loaded = false;
+    bool stub = false;  // stands in for a class we do not implement: unknown messages return nil
     uint64_t imageId = 0;  // 0 = built in
 };
 
@@ -93,6 +94,8 @@ R send(void* self, SEL s) {
 }
 
 extern "C" void* ilayer_objc_unrecognized(void* self, SEL s) { fatalUnrecognized(self, s); }
+extern "C" void* ilayer_objc_nilreturn(void*, SEL) { return nullptr; }
+std::vector<std::string> g_stubbedClasses;
 
 // --------------------------------------------------------------- lookups --
 
@@ -121,6 +124,7 @@ IMP lookupForSend(void* self, SEL s) {
     const ClassInfo* ci = infoOf(cls);
     if (ci && ci->meta) ensureInitialized(static_cast<Class>(self));  // messaging a class
     IMP imp = findInChain(cls, s);
+    if (!imp && ci && ci->stub) return reinterpret_cast<IMP>(&ilayer_objc_nilreturn);
     return imp ? imp : reinterpret_cast<IMP>(&ilayer_objc_unrecognized);
 }
 
@@ -785,9 +789,15 @@ void* ObjcShim::resolve(const std::string&, const std::string& symbol) {
     if (symbol == "__objc_empty_vtable") return g_emptyVtable;
     static const char kClassPrefix[] = "_OBJC_CLASS_$_";
     static const char kMetaPrefix[] = "_OBJC_METACLASS_$_";
-    if (symbol.rfind(kClassPrefix, 0) == 0) return lookUpClass(symbol.substr(sizeof(kClassPrefix) - 1));
+    if (symbol.rfind(kClassPrefix, 0) == 0) {
+        const std::string n = symbol.substr(sizeof(kClassPrefix) - 1);
+        Class c = lookUpClass(n);
+        return c ? c : detail::makeStubClass(n);
+    }
     if (symbol.rfind(kMetaPrefix, 0) == 0) {
-        Class c = lookUpClass(symbol.substr(sizeof(kMetaPrefix) - 1));
+        const std::string n = symbol.substr(sizeof(kMetaPrefix) - 1);
+        Class c = lookUpClass(n);
+        if (!c) c = detail::makeStubClass(n);
         return c ? static_cast<void*>(c->isa) : nullptr;
     }
 #define X(name, fn) \
@@ -829,6 +839,23 @@ Class defineNativeClass(const char* name, Class super, uint32_t instanceSize) {
     mk(meta, true, sizeof(ObjcClass));
     st().byName[name] = cls;
     return cls;
+}
+
+Class makeStubClass(const std::string& name) {
+    Class nso = lookUpClass("NSObject");
+    if (!nso || name.empty()) return nullptr;
+    Class cls = defineNativeClass(strdup(name.c_str()), nso, 64);  // generous: stubs have no ivars of their own
+    {
+        std::lock_guard<std::recursive_mutex> lk(st().mu);
+        infoOf(cls)->stub = true;
+        infoOf(cls->isa)->stub = true;
+        g_stubbedClasses.push_back(name);
+    }
+    return cls;
+}
+std::vector<std::string> stubbedClasses() {
+    std::lock_guard<std::recursive_mutex> lk(st().mu);
+    return g_stubbedClasses;
 }
 
 void addNativeMethod(Class cls, const char* name, void* fn) { addNative(cls, name, fn); }

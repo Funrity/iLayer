@@ -35,6 +35,7 @@ struct UnresolvedImport {
     std::string library;
     std::string symbol;
     uintptr_t trapAddress = 0;
+    bool dataZero = false;  // bound to a zero-filled page (looks like a data symbol) instead of a call trap
 };
 
 struct LoadStats {
@@ -111,6 +112,7 @@ private:
     uint64_t slide_ = 0;
     bool hasMain_ = false;
     uint64_t entryOffset_ = 0;
+    uintptr_t zeroBase_ = 0;  // readable, zero-filled page that unresolved non-lazy (data) imports point to
     uintptr_t trapBase_ = 0;
     size_t trapLen_ = 0;
     LoadStats stats_;

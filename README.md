@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.8.0 — native UIKit subset: simple iOS apps get a screen and touch input**
+**Version 0.8.1 — native UIKit subset: simple iOS apps get a screen and touch input**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

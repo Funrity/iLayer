@@ -994,7 +994,7 @@ void* P(F f) { return reinterpret_cast<void*>(f); }
 }  // namespace
 
 void initFoundation() {
-    struct UIInit { ~UIInit() { initUIKit(); } };  // after every Foundation class below exists
+    struct UIInit { ~UIInit() { initFoundationExtra(); initUIKit(); } };  // after every Foundation class below exists
     UIInit uiInit;
     Class nso = lookUpClass("NSObject");
     addNativeMethod(nso, "description", P(nso_description));
@@ -1168,6 +1168,7 @@ void* nsArrayMake(const std::vector<void*>& items) { return arrFromVector(items)
 
 void* foundationResolve(const std::string& symbol) {
     if (void* u = uikitResolve(symbol)) return u;
+    if (void* x = foundationExtraResolve(symbol)) return x;
     if (symbol == "___CFConstantStringClassReference") return gNSConstantString;
     if (symbol == "__NSConcreteStackBlock") return gStackBlock;
     if (symbol == "__NSConcreteGlobalBlock") return gGlobalBlock;

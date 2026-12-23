@@ -205,3 +205,14 @@ variables, superclass first).
 * Text width uses an approximation (about 0.55 em per Latin character), so `sizeToFit` can differ slightly from iOS.
 * Not implemented: `drawRect:` / Core Graphics, images, scroll and table views, gesture recognizers, navigation
   controllers, text input, Auto Layout, transforms, animations (blocks run immediately).
+
+## Missing frameworks (0.8.1)
+
+Apps from a firmware import far more than we implement. Instead of dying at the first missing symbol:
+
+* an unknown `_OBJC_CLASS_$_X` binds to a *stub class* whose unknown messages return nil (listed in the run report);
+* in classic dyld info, unknown **non-lazy** binds (most likely data such as `NSString *const` keys) point at a
+  zero-filled page; unknown **lazy** binds (calls) still trap and name the function;
+* small Foundation additions: NSBundle (empty), NSURL, NSUserDefaults (memory), NSDate, NSError, NSData, `setenv`.
+
+This is a heuristic: a program that depends on a stubbed class for real work will misbehave, not crash.

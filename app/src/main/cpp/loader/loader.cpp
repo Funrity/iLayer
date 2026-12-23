@@ -55,6 +55,8 @@ struct Ctx {
     std::map<std::string, uintptr_t> traps;
     std::vector<UnresolvedImport>* unresolved = nullptr;
     uintptr_t trapBase = 0;
+    uintptr_t zeroBase = 0;
+    bool zeroData = false;  // set while binding a classic non-lazy stream: unknown symbols are most likely data
     LoadStats* stats = nullptr;
     std::map<std::string, void*> resolvedCache;
     uint64_t slide = 0;
@@ -94,6 +96,16 @@ struct Ctx {
         }
         if (p) { *out = reinterpret_cast<uintptr_t>(p); return true; }
         if (weak) { *out = 0; return true; }  // dyld semantics: unresolved weak imports become null
+        if (zeroData && zeroBase) {
+            auto z = traps.find(key);
+            if (z == traps.end()) {
+                z = traps.emplace(key, zeroBase).first;
+                unresolved->push_back({lib, sym, zeroBase, true});
+                ++stats->unresolvedImports;
+            }
+            *out = z->second;
+            return true;
+        }
         auto t = traps.find(key);
         if (t == traps.end()) {
             if (traps.size() >= kMaxTraps) return fail("too many unresolved imports");
@@ -277,6 +289,8 @@ bool runRebase(Ctx& c, const uint8_t* data, size_t size) {
 // `lazy`: a lazy stream is a list of independent records separated by BIND_OPCODE_DONE.
 bool runBind(Ctx& c, const uint8_t* data, size_t size, bool lazy) {
     Reader r{data, data + size};
+    c.zeroData = !lazy;
+    struct ResetZero { Ctx& c; ~ResetZero() { c.zeroData = false; } } resetZero{c};
     int64_t ordinal = 0;
     std::string sym;
     bool weakImport = false;
@@ -458,6 +472,7 @@ LoadedImage::~LoadedImage() {
     for (auto it = unload_.rbegin(); it != unload_.rend(); ++it) (*it)();
     if (mapStart_) munmap(reinterpret_cast<void*>(mapStart_), mapLen_);
     if (trapBase_) munmap(reinterpret_cast<void*>(trapBase_), trapLen_);
+    if (zeroBase_) munmap(reinterpret_cast<void*>(zeroBase_), 4096);
 }
 
 const SectionInfo* LoadedImage::findSection(const std::string& segment, const std::string& name) const {
@@ -620,6 +635,11 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
     img->trapBase_ = reinterpret_cast<uintptr_t>(t);
     img->trapLen_ = kMaxTraps * kTrapStride;
     c.trapBase = img->trapBase_;
+    void* z = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (z != MAP_FAILED) {
+        img->zeroBase_ = reinterpret_cast<uintptr_t>(z);
+        c.zeroBase = img->zeroBase_;
+    }
 
     for (const auto& s : c.segs) {
         if (!s.mapped) continue;

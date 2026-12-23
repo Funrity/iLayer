@@ -10,6 +10,7 @@
 #include "../analysis/bytes.h"
 #include "../analysis/macho_peek.h"
 #include "../analysis/report.h"
+#include "../objc/objc_internal.h"
 #include "../objc/objc_runtime.h"
 #include "libsystem_shim.h"
 #include "selftest_images.h"
@@ -62,6 +63,7 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
     if (!slice) return result(false, false, text + "The file has no arm64 slice.");
     text += std::string("Slice: ") + cpuName(slice->cpuType, slice->cpuSubType) + "\n";
 
+    const size_t stubsBefore = objc::detail::stubbedClasses().size();
     LibSystemShim libsys;
     objc::ObjcShim objcShim;
     objc::CompositeResolver resolver({&libsys, &objcShim});
@@ -88,7 +90,15 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
             break;
         }
         const size_t slash = u.library.rfind('/');
-        text += "  " + u.symbol + "  (" + (slash == std::string::npos ? u.library : u.library.substr(slash + 1)) + ")\n";
+        text += "  " + u.symbol + "  (" + (slash == std::string::npos ? u.library : u.library.substr(slash + 1)) + ")" +
+                (u.dataZero ? "  [bound to a zero page]" : "") + "\n";
+    }
+    {
+        const auto stubs = objc::detail::stubbedClasses();
+        if (stubs.size() > stubsBefore) {
+            text += "Stubbed classes (not implemented, every message returns nil): " + std::to_string(stubs.size() - stubsBefore) + "\n";
+            for (size_t i = stubsBefore; i < stubs.size() && i < stubsBefore + 60; ++i) text += "  " + stubs[i] + "\n";
+        }
     }
 
     if (!img->hasMain()) return result(false, false, text + "\nThe program has no main(): nothing to run.");

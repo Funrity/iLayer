@@ -15,6 +15,11 @@ Class defineNativeClass(const char* name, Class super, uint32_t instanceSize);
 void addNativeMethod(Class cls, const char* name, void* fn);       // instance method
 void addNativeClassMethod(Class cls, const char* name, void* fn);  // class method
 
+// Placeholder for a framework class we do not implement (UIKit/Foundation/SafariServices...): every
+// message it does not know returns nil, so programs get further instead of dying. Listed for the report.
+Class makeStubClass(const std::string& name);
+std::vector<std::string> stubbedClasses();
+
 void* allocInstance(Class cls);        // zeroed instance with retain count 1
 void* retainObj(void* o);
 void releaseObj(void* o);
@@ -37,6 +42,9 @@ std::string nsStringValue(void* str);
 void* nsStringMake(const std::string& utf8);
 bool nsIsString(void* obj);
 void* nsArrayMake(const std::vector<void*>& items);
+
+void initFoundationExtra();                              // foundation_extra.cpp
+void* foundationExtraResolve(const std::string& symbol);
 
 // UIKit (ui/uikit.cpp)
 void initUIKit();

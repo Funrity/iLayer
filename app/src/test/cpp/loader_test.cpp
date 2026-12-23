@@ -83,7 +83,14 @@ void testErrors() {
         bool sawPuts = false;
         for (const auto& u : bare->unresolved()) sawPuts = sawPuts || u.symbol == "_puts";
         CHECK(sawPuts);
-        CHECK(bare->describeAddress(bare->unresolved()[0].trapAddress).find("unresolved import") == 0);
+        bool checked = false;
+        for (const auto& u : bare->unresolved()) {
+            if (u.dataZero) continue;  // non-lazy imports point at a zero page, only calls trap
+            CHECK(bare->describeAddress(u.trapAddress).find("unresolved import") == 0);
+            checked = true;
+            break;
+        }
+        CHECK(checked);
     }
 
     // Truncated and damaged files: never crash, either load or explain.
@@ -356,6 +363,31 @@ void testUIKitNative() {
     ui::hostReset();
 }
 
+void testFoundationExtra() {
+    using namespace uitest;
+    namespace d = objc::detail;
+    void* url = csend("NSURL", "URLWithString:", str("https://example.com:8080/a/b?q=1"));
+    CHECK(url && d::nsStringValue(tsend(url, "host")) == "example.com" && d::nsStringValue(tsend(url, "scheme")) == "https");
+    CHECK(d::nsStringValue(tsend(url, "path")) == "/a/b");
+    void* defs = csend("NSUserDefaults", "standardUserDefaults");
+    tsend(defs, "setInteger:forKey:", 5L, str("n"));
+    tsend(defs, "setBool:forKey:", 1u, str("b"));
+    tsend(defs, "setObject:forKey:", str("v"), str("s"));
+    CHECK(tsend<long>(defs, "integerForKey:", str("n")) == 5 && tsend<int>(defs, "boolForKey:", str("b")) == 1);
+    CHECK(d::nsStringValue(tsend(defs, "stringForKey:", str("s"))) == "v" && tsend(defs, "stringForKey:", str("missing")) == nullptr);
+    void* err = csend("NSError", "errorWithDomain:code:userInfo:", str("D"), 3L, nullptr);
+    CHECK(tsend<long>(err, "code") == 3);
+    void* date = csend("NSDate", "date");
+    CHECK(tsend<double>(date, "timeIntervalSince1970") > 1.6e9);
+    // a class we do not implement becomes a stub that answers nil
+    objc::ObjcShim shim;
+    void* stub = shim.resolve("", "_OBJC_CLASS_$_SFNotARealClass");
+    CHECK(stub != nullptr);
+    void* inst = tsend(tsend(stub, "alloc"), "init");
+    CHECK(inst != nullptr && reinterpret_cast<void* (*)(void*, objc::SEL)>(d::lookupForSendImp(inst, objc::registerSelector("anyUnknownSelector")))(inst, objc::registerSelector("anyUnknownSelector")) == nullptr);
+    CHECK(!d::stubbedClasses().empty() && shim.resolve("", "_setenv") != nullptr && shim.resolve("", "_objc_retainAutorelease") != nullptr);
+}
+
 // ---- ivar sliding: guest subclass of a native class with a different size ----
 
 int main() {
@@ -363,6 +395,7 @@ int main() {
     testRunFromArchive();
     testFoundationNative();
     testUIKitNative();
+    testFoundationExtra();
     testObjcRegistration();
     testSelfTest();
     testErrors();
