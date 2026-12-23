@@ -25,9 +25,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.ilayer.LoaderUiState
 import com.ilayer.LoaderViewModel
+import com.ilayer.RuntimeBridge
 import com.ilayer.ui.theme.MonospaceStyle
 import com.ilayer.ui.theme.StatusBusy
 import com.ilayer.ui.theme.StatusError
@@ -37,6 +39,10 @@ import com.ilayer.ui.theme.StatusReady
 @Composable
 fun LoaderScreen(viewModel: LoaderViewModel, onBack: () -> Unit) {
     val state by viewModel.state.collectAsState()
+    val uiActive by viewModel.uiActive.collectAsState()
+    val demoResult by viewModel.demoResult.collectAsState()
+    val metrics = LocalContext.current.resources.displayMetrics
+    if (uiActive) AppScreen(onStop = { RuntimeBridge.uiQuit() })
     Scaffold(
         topBar = {
             TopAppBar(
@@ -79,6 +85,26 @@ fun LoaderScreen(viewModel: LoaderViewModel, onBack: () -> Unit) {
                     ) {
                         Text(if (state is LoaderUiState.Running) "Running…" else "Run self-test")
                     }
+                }
+            }
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Stage 6 demo app", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Runs a small built-in UIKit app (a label, a button and a custom view) on the native UIKit " +
+                            "subset and shows its screen. Tap the button; use Stop to leave.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = { viewModel.runDemo(metrics.widthPixels, metrics.heightPixels) },
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) { Text("Run demo app") }
+                    if (demoResult.isNotEmpty()) Text(demoResult, style = MonospaceStyle)
                 }
             }
             when (val s = state) {

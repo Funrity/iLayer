@@ -12,6 +12,7 @@
 #include "../analysis/report.h"
 #include "../objc/objc_runtime.h"
 #include "libsystem_shim.h"
+#include "selftest_images.h"
 #include "loader.h"
 #include "runner.h"
 
@@ -32,20 +33,25 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
     using namespace analysis;
     std::string text = "Program: " + path + "\n";
     std::string error;
-    auto source = FdSource::adopt(fd, &error);
-    if (!source) return result(false, false, text + "Cannot open the file: " + error);
-    auto zip = ZipArchive::open(source, &error);
-    if (!zip) return result(false, false, text + "Cannot open the archive: " + error);
-
     std::vector<uint8_t> bytes;
-    if (kind == "ipa") {
-        const ZipEntry* e = zip->find(path);
-        if (!e) return result(false, false, text + "The executable is not in the archive.");
-        if (!zip->readAll(*e, bytes, kMaxExecutable, &error)) return result(false, false, text + "Cannot read the executable: " + error);
-    } else if (kind == "ipsw") {
-        if (!readIpswFile(*zip, path, bytes, kMaxExecutable, &error)) return result(false, false, text + error);
+    if (kind == "demo") {
+        // The built-in UIKit demo app (the self-test fixture); no archive involved.
+        if (fd >= 0) close(fd);
+        bytes.assign(fixtures::k_uikit_app, fixtures::k_uikit_app + sizeof(fixtures::k_uikit_app));
     } else {
-        return result(false, false, text + "Unknown archive kind '" + kind + "'.");
+        auto source = FdSource::adopt(fd, &error);
+        if (!source) return result(false, false, text + "Cannot open the file: " + error);
+        auto zip = ZipArchive::open(source, &error);
+        if (!zip) return result(false, false, text + "Cannot open the archive: " + error);
+        if (kind == "ipa") {
+            const ZipEntry* e = zip->find(path);
+            if (!e) return result(false, false, text + "The executable is not in the archive.");
+            if (!zip->readAll(*e, bytes, kMaxExecutable, &error)) return result(false, false, text + "Cannot read the executable: " + error);
+        } else if (kind == "ipsw") {
+            if (!readIpswFile(*zip, path, bytes, kMaxExecutable, &error)) return result(false, false, text + error);
+        } else {
+            return result(false, false, text + "Unknown archive kind '" + kind + "'.");
+        }
     }
     text += "Executable size: " + humanSize(bytes.size()) + "\n";
 

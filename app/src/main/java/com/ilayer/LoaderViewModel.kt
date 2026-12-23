@@ -3,6 +3,7 @@ package com.ilayer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,37 @@ sealed interface LoaderUiState {
 class LoaderViewModel : ViewModel() {
     private val _state = MutableStateFlow<LoaderUiState>(LoaderUiState.Idle)
     val state: StateFlow<LoaderUiState> = _state.asStateFlow()
+
+    private val _uiActive = MutableStateFlow(false)
+
+    /** True while the demo app shows its UIKit screen. */
+    val uiActive: StateFlow<Boolean> = _uiActive.asStateFlow()
+    private var demoRunning = false
+
+    /** Runs the built-in UIKit demo app so its screen can be seen and touched. */
+    fun runDemo(screenWidthPx: Int, screenHeightPx: Int) {
+        if (demoRunning) return
+        demoRunning = true
+        RuntimeBridge.uiSetScreen(screenWidthPx, screenHeightPx)
+        viewModelScope.launch {
+            val poll = launch {
+                while (true) {
+                    _uiActive.value = RuntimeBridge.uiRunning()
+                    delay(100)
+                }
+            }
+            val json = withContext(Dispatchers.Default) { RuntimeBridge.runProgram(-1, "demo", "demo") }
+            poll.cancel()
+            _uiActive.value = false
+            demoRunning = false
+            _demoResult.value = json
+        }
+    }
+
+    private val _demoResult = MutableStateFlow("")
+
+    /** JSON result of the last demo run ({ok, started, text}) or empty. */
+    val demoResult: StateFlow<String> = _demoResult.asStateFlow()
 
     fun run() {
         if (_state.value is LoaderUiState.Running) return
