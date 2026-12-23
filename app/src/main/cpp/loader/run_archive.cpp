@@ -109,6 +109,7 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
     setLenientMissingCalls(true);  // an app run for exploration: missing functions return 0 and are listed
     const RunResult r = runMain(*img, {path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1)});
     setLenientMissingCalls(false);
+    if (r.hung) (void)img.release();  // a thread is still inside the image: leak it rather than unmap it
     ui::hostReset();
     if (!r.started) return result(false, false, text + "Could not start: " + r.error);
     if (!r.output.empty()) text += "Output:\n" + r.output + (r.output.back() == '\n' ? "" : "\n");

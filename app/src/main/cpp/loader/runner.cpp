@@ -24,9 +24,11 @@ namespace ilayer::loader {
 namespace {
 std::atomic<bool> g_interactive{false};
 std::atomic<bool> g_lenient{false};
+std::atomic<int> g_watchdogSec{30};
 }
 void setGuestInteractive(bool on) { g_interactive.store(on); }
 bool guestInteractive() { return g_interactive.load(); }
+void setWatchdogSeconds(int s) { g_watchdogSec.store(s < 1 ? 1 : s); }
 void setLenientMissingCalls(bool on) { g_lenient.store(on); }
 
 #if ILAYER_CAN_EXECUTE
@@ -45,6 +47,8 @@ struct GuestCtx {
     std::vector<std::string> missing;  // unresolved imports called in lenient mode (name -> count in `missingCounts`)
     std::vector<int> missingCounts;
     int lenientCalls = 0;
+    uintptr_t stackLo = 0, stackHi = 0;
+    bool probe = false;  // the watchdog interrupted a program that did not finish
     bool done = false;
 };
 
@@ -100,6 +104,21 @@ void onSignal(int sig, siginfo_t* info, void* ucv) {
     }
     if (!why.empty()) msg += ": " + why;
     if (const std::string l = ctx->image->describeAddress(lr); !l.empty() && l.rfind("image+", 0) == 0) msg += " (called from " + l + ")";
+    {   // frame-pointer walk: where in the program were we?
+        std::string trace;
+        int shown = 0;
+        uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+        for (int depth = 0; depth < 64 && shown < 12 && fp >= ctx->stackLo && fp + 16 <= ctx->stackHi && (fp & 7) == 0; ++depth) {
+            const uintptr_t ret = reinterpret_cast<const uintptr_t*>(fp)[1];
+            const uintptr_t next = reinterpret_cast<const uintptr_t*>(fp)[0];
+            const std::string d = ctx->image->describeAddress(ret);
+            if (d.rfind("image+", 0) == 0) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
+            if (next <= fp) break;
+            fp = next;
+        }
+        if (!trace.empty()) msg += " [stack: " + trace + "]";
+    }
+    if (ctx->probe) msg = "the program was still running after the time limit (hang); interrupted at " + msg;
     ctx->crash = msg;
     ctx->crashed = true;
     siglongjmp(ctx->jb, 2);
@@ -129,6 +148,17 @@ void* guestThread(void* arg) {
     ss.ss_flags = 0;
     if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, nullptr);
 
+    {
+        pthread_attr_t at;
+        if (pthread_getattr_np(pthread_self(), &at) == 0) {
+            void* lo = nullptr;
+            size_t sz = 0;
+            pthread_attr_getstack(&at, &lo, &sz);
+            ctx->stackLo = reinterpret_cast<uintptr_t>(lo);
+            ctx->stackHi = ctx->stackLo + sz;
+            pthread_attr_destroy(&at);
+        }
+    }
     tl_ctx = ctx;
     if (sigsetjmp(ctx->jb, 1) == 0) {
         std::vector<char*> argv;
@@ -187,16 +217,25 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args) {
     r.started = true;
     // Watchdog: a guest that never returns (deadlock, infinite loop) must not freeze the caller.
     bool finished = false;
-    for (int i = 0; i < 30 * 200; ++i) {  // 30 s without being interactive
+    const int limit = g_watchdogSec.load() * 200;
+    for (int i = 0; i < limit; ++i) {  // 30 s by default, without being interactive
         if (__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE)) { finished = true; break; }
         if (g_interactive.load()) i = 0;
         usleep(5000);
     }
     g_interactive.store(false);
     if (!finished) {
+        // Interrupt it: the handler reports where it is and unwinds the guest thread.
+        ctx.probe = true;
+        pthread_kill(th, SIGTRAP);
+        for (int i = 0; i < 400 && !__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE); ++i) usleep(5000);
+        finished = __atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE);
+    }
+    if (!finished) {
         pthread_detach(th);
         r.crashed = true;
-        r.crash = "the program did not finish within 30 seconds (hang or deadlock)";
+        r.hung = true;
+        r.crash = "the program did not finish in time and could not be interrupted (deadlock)";
         fillMissing(r);
         r.output = ctx.output;  // best effort snapshot; the context is leaked on purpose
         return r;

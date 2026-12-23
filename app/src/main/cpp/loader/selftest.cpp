@@ -268,6 +268,41 @@ SelfTestCase runLenientCase() {
     return tc;
 }
 
+// A program that never returns: the watchdog interrupts it and reports where it was.
+SelfTestCase runHangCase() {
+    SelfTestCase tc;
+    tc.name = "Watchdog interrupts a hanging program";
+    Check ck{tc};
+    MemorySource src(std::vector<uint8_t>(fixtures::k_hang_classic, fixtures::k_hang_classic + sizeof(fixtures::k_hang_classic)));
+    const analysis::MachOInfo info = analysis::peekMachO(src);
+    if (!info.valid || !info.preferred()) {
+        tc.lines.push_back("FAIL  the embedded image is not a valid Mach-O");
+        return tc;
+    }
+    LibSystemShim libsys;
+    std::string err;
+    auto img = loadImage(src, *info.preferred(), libsys, &err);
+    if (!img) {
+        tc.lines.push_back("FAIL  load: " + err);
+        return tc;
+    }
+    if (!canExecuteGuestCode()) {
+        tc.lines.push_back("info  execution skipped: this host cannot run ARM64 code");
+        tc.passed = true;
+        return tc;
+    }
+    tc.executed = true;
+    setWatchdogSeconds(1);
+    const RunResult r = runMain(*img, {"hang"});
+    setWatchdogSeconds(30);
+    ck.expect(r.started && r.crashed && !r.hung, "the hang was interrupted");
+    ck.expect(r.crash.find("hang") != std::string::npos && r.crash.find("image+0x") != std::string::npos, "the report says where it was");
+    tc.lines.push_back("info  " + r.crash);
+    if (r.hung) (void)img.release();
+    tc.passed = ck.ok;
+    return tc;
+}
+
 std::string jsonEscape(const std::string& s) {
     std::string o;
     for (unsigned char ch : s) {
@@ -307,6 +342,7 @@ SelfTestResult runLoaderSelfTest() {
     r.cases.push_back(runObjcCase("Objective-C runtime, ARC", fixtures::k_objc_arc, "objc arc ok"));
     r.cases.push_back(runObjcCase("Foundation: strings, collections, blocks, NSLog", fixtures::k_foundation, "foundation ok"));
     r.cases.push_back(runLenientCase());
+    r.cases.push_back(runHangCase());
     r.cases.push_back(runUiKitCase());
     r.cases.push_back(runObjcCase("arm64e: PAuth instructions rewritten", fixtures::k_arm64e_pac, "arm64e ok", 0, true));
     r.allPassed = true;

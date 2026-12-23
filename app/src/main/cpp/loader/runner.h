@@ -14,6 +14,7 @@ struct RunResult {
     bool completed = false;  // main returned or the program called exit()
     int exitCode = 0;
     bool crashed = false;
+    bool hung = false;       // the guest thread is still running: its image must never be unloaded
     std::string crash;       // e.g. "SIGSEGV at 0x...: unresolved import _foo"
     std::string output;      // everything the program wrote to stdout / stderr
     std::string error;
@@ -22,6 +23,9 @@ struct RunResult {
 
 // True when this build can execute ARM64 code (ARM64 Linux / Android hosts).
 bool canExecuteGuestCode();
+
+// Seconds runMain waits for a program that is not interactive (default 30).
+void setWatchdogSeconds(int seconds);
 
 // Lenient mode: a call to an unresolved import returns 0 (and is recorded) instead of crashing.
 void setLenientMissingCalls(bool on);
