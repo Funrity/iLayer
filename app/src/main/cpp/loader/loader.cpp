@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <set>
 
 namespace ilayer::loader {
 
@@ -57,6 +58,8 @@ struct Ctx {
     uintptr_t trapBase = 0;
     uintptr_t zeroBase = 0;
     size_t zeroSlots = 0;
+    bool slotsScanned = false;
+    std::set<uint64_t> fnSlots;  // vm addresses of pointers that call stubs load and jump through (= functions)
     bool zeroData = false;  // set while binding a classic non-lazy stream: unknown symbols are most likely data
     LoadStats* stats = nullptr;
     std::map<std::string, void*> resolvedCache;
@@ -290,6 +293,53 @@ bool runRebase(Ctx& c, const uint8_t* data, size_t size) {
 }
 
 // `lazy`: a lazy stream is a list of independent records separated by BIND_OPCODE_DONE.
+
+// Finds the pointer slots that __stubs / __auth_stubs jump through: those hold functions, so an unresolved
+// import bound there must trap on a call rather than read as zero data.
+void scanStubSlots(Ctx& c) {
+    c.slotsScanned = true;
+    for (const auto& rs : c.rawSections) {
+        const bool stubs = rs.name == "__stubs" || rs.name == "__auth_stubs";
+        if (!stubs && rs.name != "__text") continue;
+        if (rs.addr < c.lowAddr || rs.addr - c.lowAddr > c.span || rs.size > c.span - (rs.addr - c.lowAddr)) continue;
+        const uint8_t* code = c.mem + (rs.addr - c.lowAddr);
+        const size_t n = static_cast<size_t>(rs.size / 4);
+        auto word = [&](size_t i) { uint32_t w; std::memcpy(&w, code + i * 4, 4); return w; };
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const uint32_t a = word(i);
+            if ((a & 0x9F000000) != 0x90000000) continue;  // ADRP
+            const unsigned rd = a & 31;
+            if (stubs && rd != 16 && rd != 17) continue;
+            int64_t imm = static_cast<int64_t>(((a >> 5) & 0x7FFFF) << 2 | ((a >> 29) & 3));
+            if (imm & (1 << 20)) imm -= (1 << 21);
+            const uint64_t pc = rs.addr + i * 4;
+            const uint64_t page = (pc & ~0xFFFull) + static_cast<uint64_t>(imm << 12);
+            const uint32_t b = word(i + 1);
+            if (!stubs) {
+                // inline call: adrp xN; ldr xT,[xN,#imm]; ... blr/br/blraa/braa xT
+                if ((b & 0xFFC00000) != 0xF9400000 || ((b >> 5) & 31) != rd) continue;
+                const unsigned t = b & 31;
+                bool called = false;
+                for (size_t k = i + 2; k < n && k <= i + 4; ++k) {
+                    const uint32_t w = word(k);
+                    const uint32_t hi = w & 0xFFFFFC00;
+                    const bool branch = hi == 0xD61F0000 || hi == 0xD63F0000 || hi == 0xD61F0800 || hi == 0xD61F0C00 ||
+                                        hi == 0xD63F0800 || hi == 0xD63F0C00 || hi == 0xD71F0800 || hi == 0xD71F0C00 ||
+                                        hi == 0xD73F0800 || hi == 0xD73F0C00;
+                    if (branch && ((w >> 5) & 31) == t) called = true;
+                }
+                if (called) c.fnSlots.insert(page + (((b >> 10) & 0xFFF) << 3));
+                continue;
+            }
+            if ((b & 0xFFC00000) == 0x91000000 && ((b >> 5) & 31) == rd) {          // ADD Xd, Xn, #imm
+                c.fnSlots.insert(page + (((b >> 10) & 0xFFF) << (((b >> 22) & 1) ? 12 : 0)));
+            } else if ((b & 0xFFC00000) == 0xF9400000 && ((b >> 5) & 31) == rd) {  // LDR Xt, [Xn, #imm]
+                c.fnSlots.insert(page + (((b >> 10) & 0xFFF) << 3));
+            }
+        }
+    }
+}
+
 bool runBind(Ctx& c, const uint8_t* data, size_t size, bool lazy) {
     Reader r{data, data + size};
     c.zeroData = !lazy;
@@ -311,7 +361,8 @@ bool runBind(Ctx& c, const uint8_t* data, size_t size, bool lazy) {
         if (!lazy) {
             // arm64e call stubs go through __auth_got: those pointers are functions, never data
             const uint64_t vm = addr - reinterpret_cast<uintptr_t>(c.mem) + c.lowAddr;
-            bool fn = false;
+            if (!c.slotsScanned) scanStubSlots(c);
+            bool fn = c.fnSlots.count(vm) != 0;
             for (const auto& rs : c.rawSections) if (rs.name == "__auth_got" && vm >= rs.addr && vm - rs.addr < rs.size) fn = true;
             c.zeroData = !fn;
         }
