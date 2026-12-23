@@ -78,8 +78,10 @@ void onSignal(int sig, siginfo_t* info, void* ucv) {
                   static_cast<unsigned long long>(addr), static_cast<unsigned long long>(pc), static_cast<unsigned long long>(lr));
     std::string msg = buf;
     std::string why = ctx->image->describeAddress(pc);
-    if (g_lenient.load() && sig == SIGSEGV && pc == addr && why.rfind("unresolved import ", 0) == 0 && ctx->lenientCalls < 20000) {
-        std::string name = why.substr(18);
+    if (g_lenient.load() && sig == SIGSEGV && pc == addr && (why.rfind("unresolved import ", 0) == 0 || why.rfind("data import ", 0) == 0) &&
+        ctx->lenientCalls < 20000) {
+        // (a "data import" slot that gets executed was a function after all)
+        std::string name = why.substr(why[0] == 'u' ? 18 : 12);
         const size_t sp = name.find(" (");
         if (sp != std::string::npos) name.resize(sp);
         size_t i = 0;
