@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -844,7 +845,14 @@ Class defineNativeClass(const char* name, Class super, uint32_t instanceSize) {
 Class makeStubClass(const std::string& name) {
     Class nso = lookUpClass("NSObject");
     if (!nso || name.empty()) return nullptr;
-    Class cls = defineNativeClass(strdup(name.c_str()), nso, 64);  // generous: stubs have no ivars of their own
+    static std::deque<std::string> names;  // class names must stay valid as long as the class
+    const char* cname;
+    {
+        std::lock_guard<std::recursive_mutex> lk(st().mu);
+        names.push_back(name);
+        cname = names.back().c_str();
+    }
+    Class cls = defineNativeClass(cname, nso, 64);  // generous: stubs have no ivars of their own
     {
         std::lock_guard<std::recursive_mutex> lk(st().mu);
         infoOf(cls)->stub = true;
