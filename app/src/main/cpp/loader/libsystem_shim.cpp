@@ -84,9 +84,19 @@ const char* const kPassthrough[] = {
     "isupper", "islower", "isxdigit", "isprint", "ispunct", "usleep", "sleep", "nanosleep", "arc4random", "arc4random_buf",
     "arc4random_uniform", "rand", "srand", "random", "srandom", "time", "sqrt", "sqrtf", "pow", "powf", "floor", "floorf", "ceil",
     "ceilf", "fabs", "fabsf", "fmod", "fmodf", "round", "roundf", "sin", "sinf", "cos", "cosf", "tan", "atan", "atan2", "atan2f",
-    "exp", "log", "log10", "log2", "htons", "htonl", "ntohs", "ntohl", "getenv", "setenv", "unsetenv", "getpagesize",
+    "exp", "log", "log10", "log2", "htons", "htonl", "ntohs", "ntohl", "getenv", "setenv", "unsetenv", "getpagesize", "strerror", "bzero",
 };
 
+
+// System calls and stdio we cannot honour (Darwin structs and flag values differ, or there is no such resource):
+// they fail the way the real call would, instead of "succeeding" with 0.
+int g_guestErrno = 0;
+extern "C" {
+long shim_fail() { g_guestErrno = 1; return -1; }
+long shim_zero() { return 0; }
+long shim_one() { return 1; }
+int* shim_error_loc() { return &g_guestErrno; }
+}
 extern "C" {
 void* shim_memcpy_chk(void* d, const void* s, unsigned long n, unsigned long) { return std::memcpy(d, s, n); }
 void* shim_memmove_chk(void* d, const void* s, unsigned long n, unsigned long) { return std::memmove(d, s, n); }
@@ -113,6 +123,20 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         {"___toupper", reinterpret_cast<void*>(&shim_toupper)},
     };
     if (auto c = chk.find(symbol); c != chk.end()) return c->second;
+    static const std::map<std::string, void*> fails = [] {
+        std::map<std::string, void*> m;
+        for (const char* n : {"_open", "_fstat", "_lstat", "_stat", "_read", "_select", "_socket", "_connect", "_bind", "_listen", "_accept",
+                              "_send", "_recv", "_sendto", "_recvfrom", "_setsockopt", "_getsockopt", "_fcntl", "_ioctl", "_poll", "_pipe",
+                              "_mkdir", "_unlink", "_rename", "_getaddrinfo", "_getsockname", "_shutdown", "_access", "_fstat$INODE64",
+                              "_stat$INODE64", "_lstat$INODE64"})
+            m[n] = reinterpret_cast<void*>(&shim_fail);
+        for (const char* n : {"_close", "_fclose", "_ferror", "_fflush", "_fopen", "_fread", "_fwrite", "_fgets", "_fputs", "_gethostbyname", "_freeaddrinfo"})
+            m[n] = reinterpret_cast<void*>(&shim_zero);
+        m["_feof"] = reinterpret_cast<void*>(&shim_one);
+        m["___error"] = reinterpret_cast<void*>(&shim_error_loc);
+        return m;
+    }();
+    if (auto f = fails.find(symbol); f != fails.end()) return f->second;
     if (symbol.size() > 1 && symbol[0] == '_')
         for (const char* name : kPassthrough)
             if (symbol.compare(1, std::string::npos, name) == 0) return dlsym(RTLD_DEFAULT, name);

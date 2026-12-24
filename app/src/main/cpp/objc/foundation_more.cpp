@@ -190,7 +190,50 @@ bool endsWith(const std::string& s, const char* suf) {
 
 }  // namespace
 
+// ---- NSString path helpers ----
+std::string pathTrim(std::string t) {
+    while (t.size() > 1 && t.back() == '/') t.pop_back();
+    return t;
+}
+void* str_appendPath(void* self, SEL, void* comp) {
+    const std::string a = nsStringValue(self), b = comp ? nsStringValue(comp) : std::string();
+    if (b.empty()) return nsStringMake(a);
+    if (a.empty()) return nsStringMake(b);
+    return nsStringMake(a.back() == '/' ? a + b : a + "/" + b);
+}
+void* str_lastPath(void* self, SEL) {
+    const std::string t = pathTrim(nsStringValue(self));
+    const size_t i = t.rfind('/');
+    return nsStringMake(i == std::string::npos || t.size() == 1 ? t : t.substr(i + 1));
+}
+void* str_delLastPath(void* self, SEL) {
+    const std::string t = pathTrim(nsStringValue(self));
+    const size_t i = t.rfind('/');
+    if (i == std::string::npos) return nsStringMake("");
+    return nsStringMake(i == 0 ? "/" : t.substr(0, i));
+}
+void* str_pathExt(void* self, SEL) {
+    const std::string t = pathTrim(nsStringValue(self));
+    const size_t sl = t.rfind('/'), dot = t.rfind('.');
+    return nsStringMake(dot == std::string::npos || (sl != std::string::npos && dot < sl) ? "" : t.substr(dot + 1));
+}
+void* str_delPathExt(void* self, SEL) {
+    const std::string t = nsStringValue(self);
+    const size_t sl = t.rfind('/'), dot = t.rfind('.');
+    return nsStringMake(dot == std::string::npos || (sl != std::string::npos && dot < sl) || dot == 0 ? t : t.substr(0, dot));
+}
+void* str_appendExt(void* self, SEL, void* ext) { return nsStringMake(nsStringValue(self) + "." + (ext ? nsStringValue(ext) : std::string())); }
+
 void initFoundationMore() {
+    {
+        Class sc = lookUpClass("NSString");
+        addNativeMethod(sc, "stringByAppendingPathComponent:", P(str_appendPath));
+        addNativeMethod(sc, "lastPathComponent", P(str_lastPath));
+        addNativeMethod(sc, "stringByDeletingLastPathComponent", P(str_delLastPath));
+        addNativeMethod(sc, "pathExtension", P(str_pathExt));
+        addNativeMethod(sc, "stringByDeletingPathExtension", P(str_delPathExt));
+        addNativeMethod(sc, "stringByAppendingPathExtension:", P(str_appendExt));
+    }
     Class nso = lookUpClass("NSObject");
     gNote = defineNativeClass("NSNotification", nso, sizeof(Note));
     addNativeClassMethod(gNote, "notificationWithName:object:", P(+[](void* c, SEL s, void* n, void* o) { return note_make(c, s, n, o, nullptr); }));

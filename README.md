@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.9.6 — navigation controllers with their root controller inside the nav nib**
+**Version 0.9.7 — strerror and failing syscalls, NSString paths, parentViewController**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

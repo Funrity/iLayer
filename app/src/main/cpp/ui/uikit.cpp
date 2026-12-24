@@ -1634,7 +1634,21 @@ void view_removeGesture(void* s, SEL, void* g) {
 void* vc_nav(void* s, SEL) { return static_cast<VC*>(s)->nav; }
 void* vc_presented(void* s, SEL) { return static_cast<VC*>(s)->presented; }
 void* vc_presenting(void* s, SEL) { return static_cast<VC*>(s)->presenting; }
-void vc_addChild(void*, SEL, void*) {}
+std::map<void*, void*> gParentVC;  // child -> parent (addChildViewController:)
+void vc_addChild(void* s, SEL, void* child) {
+    if (child) gParentVC[child] = s;
+}
+void vc_moveNoop(void*, SEL, void*) {}
+void* vc_parent(void* s, SEL) {
+    if (auto it = gParentVC.find(s); it != gParentVC.end()) return it->second;
+    return static_cast<VC*>(s)->nav;
+}
+void* vc_children(void* s, SEL) {
+    std::vector<void*> kids;
+    for (const auto& kv : gParentVC)
+        if (kv.second == s) kids.push_back(kv.first);
+    return nsArrayMake(kids);
+}
 
 Window* topWindow() {
     if (gAppObj && gAppObj->keyWindow) return gAppObj->keyWindow;
@@ -1986,8 +2000,10 @@ void definePlaceholderViews() {
     addNativeMethod(gVC, "dismissViewControllerAnimated:completion:", P(vc_dismiss));
     addNativeMethod(gVC, "initWithCoder:", P(nso_initCoder));
     addNativeMethod(gVC, "addChildViewController:", P(vc_addChild));
-    addNativeMethod(gVC, "didMoveToParentViewController:", P(vc_addChild));
-    addNativeMethod(gVC, "willMoveToParentViewController:", P(vc_addChild));
+    addNativeMethod(gVC, "didMoveToParentViewController:", P(vc_moveNoop));
+    addNativeMethod(gVC, "willMoveToParentViewController:", P(vc_moveNoop));
+    addNativeMethod(gVC, "parentViewController", P(vc_parent));
+    addNativeMethod(gVC, "childViewControllers", P(vc_children));
 
     gNavVC = defineNativeClass("UINavigationController", gVC, sizeof(Nav));
     addNativeMethod(gNavVC, "loadView", P(nav_loadView));
@@ -2330,6 +2346,7 @@ void hostReset() {
     objc::detail::gWindows.clear();
     objc::detail::gPendingViews.clear();
     objc::detail::gVcNibNames.clear();
+    objc::detail::gParentVC.clear();
     objc::detail::gSegues.clear();
     objc::detail::gVcStoryboard.clear();
     objc::detail::gAppObj = nullptr;
