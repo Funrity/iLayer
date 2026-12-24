@@ -624,6 +624,38 @@ void testStoryboardSwapper() {
         CHECK(frameHas(f, "SecondScreen"));
         if (!frameHas(f, "SecondScreen")) std::fprintf(stderr, "%s\n", nib::takeLog().c_str());
     }
+    // a navigation controller whose root controller is a class swapper inside its own nib
+    {
+        W n;
+        n.object("NSObject", {});
+        nsstr(n, "UIViewController");  // 1
+        nsstr(n, "childview");         // 2
+        n.object("UINavigationController", {W::ref("UIViewControllers", 5)});                                            // 3
+        n.object("UIClassSwapper", {W::ref("UIClassName", 1), W::ref("UIOriginalClassName", 1), W::ref("UINibName", 2)});  // 4
+        n.object("NSArray", {W::ref("UINibEncoderEmptyKey", 4)});                                                        // 5
+        const std::string info2 =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>UIStoryboardDesignatedEntryPointIdentifier</key><string>navA</string>"
+            "<key>UIViewControllerIdentifiersToNibNames</key><dict><key>navA</key><string>navA</string></dict></dict></plist>";
+        std::map<std::string, std::vector<uint8_t>> f2;
+        f2["Nav.storyboardc/Info.plist"] = std::vector<uint8_t>(info2.begin(), info2.end());
+        f2["Nav.storyboardc/navA.nib"] = n.finish();
+        f2["Nav.storyboardc/childview.nib"] = viewNib("InsideNav");
+        nib::setBundle(f2);
+        void* sb2 = csend("UIStoryboard", "storyboardWithName:bundle:", str("Nav"), nullptr);
+        void* navVc = tsend(sb2, "instantiateInitialViewController");
+        CHECK(navVc != nullptr);
+        if (navVc) {
+            void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+            tsend(window, "setRootViewController:", navVc);
+            tsend(window, "makeKeyAndVisible");
+            ui::renderNow();
+            std::vector<uint8_t> f;
+            uint64_t sq = 0;
+            ui::copyFrame(0, &f, &sq);
+            CHECK(frameHas(f, "InsideNav"));
+            if (!frameHas(f, "InsideNav")) std::fprintf(stderr, "%s\n", nib::takeLog().c_str());
+        }
+    }
     nib::clearBundle();
     nib::takeLog();
     ui::hostReset();
