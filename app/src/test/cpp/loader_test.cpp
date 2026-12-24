@@ -2,6 +2,7 @@
 // their fixups verified; on ARM64 Linux hosts (CI arm runner, device) the
 // programs are executed as well.
 #include <fcntl.h>
+#include <map>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include "objc/objc_internal.h"
 #include "objc/objc_runtime.h"
 #include "ui/ui_host.h"
+#include "ui/nib.h"
 
 namespace {
 int g_checks = 0, g_failures = 0;
@@ -446,6 +448,121 @@ void testUIKitMore() {
     ui::hostReset();
 }
 
+// Writes a NIBArchive the way the parser expects it (see ui/nib.cpp).
+struct NibWriter {
+    std::vector<std::string> keys, classes;
+    std::vector<uint8_t> objs, vals;
+    uint32_t objCount = 0, valCount = 0;
+    static void varint(std::vector<uint8_t>& o, uint64_t v) {
+        while (v >= 0x80) { o.push_back(static_cast<uint8_t>(v & 0x7f)); v >>= 7; }
+        o.push_back(static_cast<uint8_t>(v | 0x80));
+    }
+    uint32_t idx(std::vector<std::string>& t, const std::string& s) {
+        for (uint32_t i = 0; i < t.size(); ++i) if (t[i] == s) return i;
+        t.push_back(s);
+        return static_cast<uint32_t>(t.size() - 1);
+    }
+    struct V { std::string key; int type; std::string payload; };
+    static V ref(const char* k, uint32_t r) { V v{k, 10, {}}; v.payload.assign(reinterpret_cast<char*>(&r), 4); return v; }
+    static V data(const char* k, const std::string& d) { V v{k, 8, {}}; std::vector<uint8_t> n; varint(n, d.size()); v.payload.assign(n.begin(), n.end()); v.payload += d; return v; }
+    static V i32(const char* k, int32_t x) { V v{k, 2, {}}; v.payload.assign(reinterpret_cast<char*>(&x), 4); return v; }
+    static std::string rectData(double x, double y, double w, double h) {
+        std::string d(1, '\x06');
+        double a[4] = {x, y, w, h};
+        d.append(reinterpret_cast<char*>(a), 32);
+        return d;
+    }
+    static std::string pointData(double x, double y) {
+        std::string d(1, '\x06');
+        double a[2] = {x, y};
+        d.append(reinterpret_cast<char*>(a), 16);
+        return d;
+    }
+    void object(const std::string& cls, const std::vector<V>& vs) {
+        varint(objs, idx(classes, cls));
+        varint(objs, valCount);
+        varint(objs, vs.size());
+        ++objCount;
+        for (const auto& v : vs) {
+            varint(vals, idx(keys, v.key));
+            vals.push_back(static_cast<uint8_t>(v.type));
+            vals.insert(vals.end(), v.payload.begin(), v.payload.end());
+            ++valCount;
+        }
+    }
+    std::vector<uint8_t> finish() {
+        std::vector<uint8_t> kb, cb;
+        for (auto& k : keys) { varint(kb, k.size()); kb.insert(kb.end(), k.begin(), k.end()); }
+        for (auto& c : classes) { std::string n = c + '\0'; varint(cb, n.size()); varint(cb, 0); cb.insert(cb.end(), n.begin(), n.end()); }
+        std::vector<uint8_t> out(50, 0);
+        std::memcpy(out.data(), "NIBArchive", 10);
+        auto put = [&](size_t at, uint32_t v) { std::memcpy(out.data() + at, &v, 4); };
+        put(10, 1); put(14, 9);
+        uint32_t off = 50;
+        put(18, objCount); put(22, off); off += static_cast<uint32_t>(objs.size());
+        put(26, static_cast<uint32_t>(keys.size())); put(30, off); off += static_cast<uint32_t>(kb.size());
+        put(34, valCount); put(38, off); off += static_cast<uint32_t>(vals.size());
+        put(42, static_cast<uint32_t>(classes.size())); put(46, off);
+        out.insert(out.end(), objs.begin(), objs.end());
+        out.insert(out.end(), kb.begin(), kb.end());
+        out.insert(out.end(), vals.begin(), vals.end());
+        out.insert(out.end(), cb.begin(), cb.end());
+        return out;
+    }
+};
+
+namespace nib = ilayer::ui::nib;
+void testStoryboard() {
+    using namespace uitest;
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    // #0 root, #1 File's Owner proxy, #2 view controller, #3 view, #4 subviews array, #5 label, #6 color
+    NibWriter w;
+    w.object("NSObject", {NibWriter::ref("UINibTopLevelObjectsKey", 1)});
+    w.object("UIProxyObject", {});
+    w.object("UIViewController", {NibWriter::ref("UIView", 3), NibWriter::data("UITitle", std::string("SBTitle\0", 8))});
+    w.object("UIView", {NibWriter::data("UIBounds", NibWriter::rectData(0, 0, 390, 844)),
+                         NibWriter::data("UICenter", NibWriter::pointData(195, 422)), NibWriter::ref("UISubviews", 4),
+                         NibWriter::ref("UIBackgroundColor", 6)});
+    w.object("NSArray", {NibWriter::ref("UINibEncoderEmptyKey", 5)});
+    w.object("UILabel", {NibWriter::data("UIBounds", NibWriter::rectData(0, 0, 200, 30)),
+                          NibWriter::data("UICenter", NibWriter::pointData(120, 100)),
+                          NibWriter::data("UIText", std::string("StoryboardLabel\0", 16))});
+    w.object("UIColor", {NibWriter::data("NSRGB", std::string("1 1 1\0", 6))});
+    const std::vector<uint8_t> nibBytes = w.finish();
+    nib::Archive parsed;
+    std::string err;
+    CHECK(nib::parse(nibBytes.data(), nibBytes.size(), parsed, &err));
+    CHECK(parsed.objects.size() == 7 && parsed.objects[5].cls == "UILabel");
+    const std::string info =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>UIStoryboardDesignatedEntryPointIdentifier</key><string>vc1</string>"
+        "<key>UIViewControllerIdentifiersToNibNames</key><dict><key>vc1</key><string>vc1</string></dict></dict></plist>";
+    const std::string app = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>UIMainStoryboardFile</key><string>Main</string></dict></plist>";
+    std::map<std::string, std::vector<uint8_t>> files;
+    files["Main.storyboardc/Info.plist"] = std::vector<uint8_t>(info.begin(), info.end());
+    files["Main.storyboardc/vc1.nib"] = nibBytes;
+    files["Info.plist"] = std::vector<uint8_t>(app.begin(), app.end());
+    nib::setBundle(files);
+
+    void* sb = csend("UIStoryboard", "storyboardWithName:bundle:", str("Main"), nullptr);
+    void* vc = tsend(sb, "instantiateInitialViewController");
+    CHECK(vc != nullptr);
+    if (vc) {
+        void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+        tsend(window, "setRootViewController:", vc);
+        tsend(window, "makeKeyAndVisible");
+        ui::renderNow();
+        std::vector<uint8_t> f;
+        uint64_t sq = 0;
+        ui::copyFrame(0, &f, &sq);
+        CHECK(frameHas(f, "StoryboardLabel"));
+    }
+    CHECK(tsend(sb, "instantiateViewControllerWithIdentifier:", str("nope")) == nullptr);
+    nib::clearBundle();
+    nib::takeLog();
+    ui::hostReset();
+}
+
 void testFoundationExtra() {
     using namespace uitest;
     namespace d = objc::detail;
@@ -480,6 +597,7 @@ int main() {
     testUIKitNative();
     testFoundationExtra();
     testUIKitMore();
+    testStoryboard();
     testObjcRegistration();
     testSelfTest();
     testErrors();

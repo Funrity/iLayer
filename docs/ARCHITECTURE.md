@@ -224,3 +224,7 @@ This is a heuristic: a program that depends on a stubbed class for real work wil
 - **UIKit additions**: UIScrollView with drag scrolling, UIImageView, placeholder views, tap gestures, UINavigationController, present/dismiss, UIAlertController/UIAlertAction.
 - Not implemented yet: UIImage, nib/storyboard loading, UITableView content, CoreData, NSURLSession, threads/operation queues, Swift.
 - Guest-code paths of these additions are exercised only by native host tests, not by ARM64 guest tests.
+
+## Storyboards (0.9.1)
+
+`run_archive` keeps `Info.plist`, `*.storyboardc/*` and `*.nib` of the app bundle in memory (`ui/nib.cpp`). When `UIMainStoryboardFile` is set, `UIApplicationMain` builds the window, the initial view controller and its views from the compiled nibs (NIBArchive parser in `ui/nib.cpp`), wires outlets/actions from `UINibConnectionsKey`, and assigns the window to the delegate. `UIStoryboard` exists too. The format knowledge is from memory and tested only against a hand-written nib: the run report prints a "Storyboard / nib loading" dump to correct it against real files. Not handled: segues, auto layout, table/collection cells, image assets.

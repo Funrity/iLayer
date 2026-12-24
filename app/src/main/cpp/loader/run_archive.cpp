@@ -1,10 +1,12 @@
 #include "run_archive.h"
 
 #include "../ui/ui_host.h"
+#include "../ui/nib.h"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <map>
 
 #include "../analysis/analyzer.h"
 #include "../analysis/bytes.h"
@@ -48,6 +50,24 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
             const ZipEntry* e = zip->find(path);
             if (!e) return result(false, false, text + "The executable is not in the archive.");
             if (!zip->readAll(*e, bytes, kMaxExecutable, &error)) return result(false, false, text + "Cannot read the executable: " + error);
+            // Keep Info.plist and the compiled storyboards / nibs: UIKit builds the first screen from them.
+            const std::string appDir = path.substr(0, path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1);
+            std::map<std::string, std::vector<uint8_t>> files;
+            uint64_t total = 0;
+            for (const auto& ze : zip->entries()) {
+                if (ze.name.compare(0, appDir.size(), appDir) != 0 || ze.uncompressedSize > (8u << 20)) continue;
+                const std::string rel = ze.name.substr(appDir.size());
+                const bool wanted = rel == "Info.plist" || rel.find(".storyboardc/") != std::string::npos ||
+                                    (rel.size() > 4 && rel.compare(rel.size() - 4, 4, ".nib") == 0);
+                if (!wanted || total > (48u << 20)) continue;
+                std::vector<uint8_t> data;
+                std::string e2;
+                if (zip->readAll(ze, data, 8u << 20, &e2)) {
+                    total += data.size();
+                    files[rel] = std::move(data);
+                }
+            }
+            ui::nib::setBundle(std::move(files));
         } else if (kind == "ipsw") {
             if (!readIpswFile(*zip, path, bytes, kMaxExecutable, &error)) return result(false, false, text + error);
         } else {
@@ -113,6 +133,9 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
     objc::detail::setLenientMessages(false);
     if (r.hung) (void)img.release();  // a thread is still inside the image: leak it rather than unmap it
     ui::hostReset();
+    const std::string nibLog = ui::nib::takeLog();
+    ui::nib::clearBundle();
+    if (!nibLog.empty()) text += "Storyboard / nib loading:\n" + nibLog;
     if (!r.started) return result(false, false, text + "Could not start: " + r.error);
     if (!r.output.empty()) text += "Output:\n" + r.output + (r.output.back() == '\n' ? "" : "\n");
     {

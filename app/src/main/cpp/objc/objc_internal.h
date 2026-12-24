@@ -33,6 +33,7 @@ void poolPop(void* token);
 void nsobjectDealloc(void* self);      // runs ivar destructors and frees
 IMP lookupForSendImp(void* self, SEL s);
 bool isKindOf(void* obj, Class cls);
+bool setIvarByName(void* obj, const std::string& name, void* value);  // compiled classes only
 
 // Foundation (foundation.cpp)
 void initFoundation();

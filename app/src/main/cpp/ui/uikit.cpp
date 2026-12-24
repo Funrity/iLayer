@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -21,9 +22,13 @@
 #include "../loader/runner.h"
 #include "../objc/objc_internal.h"
 #include "ui_host.h"
+#include "nib.h"
+#include "../analysis/plist.h"
 
 namespace ilayer::objc::detail {
 namespace {
+namespace nib = ilayer::ui::nib;
+namespace analysis = ilayer::analysis;
 
 using ilayer::objc::Class;
 using ilayer::objc::SEL;
@@ -203,6 +208,7 @@ Font* newFont(double size, bool bold) {
     return f;
 }
 extern "C" {
+double font_sysSize(void*, SEL) { return 17.0; }
 void* font_system(void*, SEL, double s) { return autoreleaseObj(newFont(s, false)); }
 void* font_bold(void*, SEL, double s) { return autoreleaseObj(newFont(s, true)); }
 void* font_weight(void*, SEL, double s, double w) { return autoreleaseObj(newFont(s, w >= 0.3)); }
@@ -684,12 +690,384 @@ void* dev_name(void*, SEL) { return nsStringMake("iPhone"); }
 long dev_idiom(void*, SEL) { return 0; }
 }
 
+// ------------------------------------------------------- storyboards / nibs --
+
+std::map<void*, void*> gPendingViews;  // view controller -> view built from a nib (used by loadView)
+
+struct NibBuild {
+    nib::Archive ar;
+    std::vector<void*> inst;
+    std::vector<char> done;
+    std::string name;
+    int depth = 0;
+    int views = 0, failedClasses = 0;
+    std::map<std::string, int> unknown;
+};
+
+bool nibNumbers(const std::string& d, size_t count, double* out) {
+    if (d.size() < 1) return false;
+    const size_t n = d.size() - 1;
+    if (n == count * 8) {
+        for (size_t i = 0; i < count; ++i) std::memcpy(&out[i], d.data() + 1 + i * 8, 8);
+        return true;
+    }
+    if (n == count * 4) {
+        for (size_t i = 0; i < count; ++i) {
+            float f;
+            std::memcpy(&f, d.data() + 1 + i * 4, 4);
+            out[i] = f;
+        }
+        return true;
+    }
+    return false;
+}
+
+double nibNumber(const nib::Value& v) { return v.type == 6 || v.type == 7 ? v.d : static_cast<double>(v.i); }
+
+std::vector<uint32_t> nibList(const NibBuild& b, const nib::Value* v) {
+    std::vector<uint32_t> out;
+    if (!v || v->type != 10 || v->ref >= b.ar.objects.size()) return out;
+    for (const auto& e : b.ar.objects[v->ref].values)
+        if (e.type == 10) out.push_back(e.ref);
+    return out;
+}
+
+const nib::Value* nibFindDeep(const NibBuild& b, const nib::Object& o, const char* key, int depth = 0) {
+    if (const nib::Value* v = o.find(key)) return v;
+    if (depth > 4) return nullptr;
+    for (const auto& e : o.values)
+        if (e.type == 10 && e.ref < b.ar.objects.size()) {
+            if (const nib::Value* v = nibFindDeep(b, b.ar.objects[e.ref], key, depth + 1)) return v;
+        }
+    return nullptr;
+}
+
+void* nibColor(const nib::Object& o) {
+    double r = 0, g = 0, bl = 0, a = 1;
+    if (const auto* v = o.find("NSRGB")) {
+        std::string t = v->data;
+        t.push_back(0);
+        std::sscanf(t.c_str(), "%lf %lf %lf", &r, &g, &bl);
+    } else if (const auto* w = o.find("NSWhite")) {
+        std::string t = w->data;
+        t.push_back(0);
+        std::sscanf(t.c_str(), "%lf", &r);
+        g = bl = r;
+    } else if (o.find("UIRed") || o.find("UIGreen") || o.find("UIBlue")) {
+        if (auto* v = o.find("UIRed")) r = nibNumber(*v);
+        if (auto* v = o.find("UIGreen")) g = nibNumber(*v);
+        if (auto* v = o.find("UIBlue")) bl = nibNumber(*v);
+    } else if (const auto* w = o.find("UIWhite")) {
+        r = g = bl = nibNumber(*w);
+    } else {
+        return nullptr;
+    }
+    if (auto* v = o.find("UIAlpha")) a = nibNumber(*v);
+    return send<void*>(gColor, "colorWithRed:green:blue:alpha:", r, g, bl, a);
+}
+
+void* nibColorRef(const NibBuild& b, const nib::Value* v) {
+    if (!v || v->type != 10 || v->ref >= b.ar.objects.size()) return nullptr;
+    return nibColor(b.ar.objects[v->ref]);
+}
+
+void* nibString(const nib::Value* v) {
+    if (!v || v->type != 8) return nullptr;
+    std::string s = v->data;
+    while (!s.empty() && s.back() == 0) s.pop_back();
+    return nsStringMake(s);
+}
+
+void nibApplyView(NibBuild& b, void* obj, const nib::Object& o) {
+    double r[4];
+    bool framed = false;
+    if (const auto* bounds = o.find("UIBounds")) {
+        double c[2] = {0, 0};
+        if (nibNumbers(bounds->data, 4, r)) {
+            if (const auto* ctr = o.find("UICenter")) nibNumbers(ctr->data, 2, c);
+            else { c[0] = r[0] + r[2] / 2; c[1] = r[1] + r[3] / 2; }
+            send(obj, "setFrame:", Rect{c[0] - r[2] / 2, c[1] - r[3] / 2, r[2], r[3]});
+            framed = true;
+        }
+    }
+    if (!framed)
+        if (const auto* fr = o.find("UIFrame"))
+            if (nibNumbers(fr->data, 4, r)) send(obj, "setFrame:", Rect{r[0], r[1], r[2], r[3]});
+    if (void* c = nibColorRef(b, o.find("UIBackgroundColor"))) send(obj, "setBackgroundColor:", c);
+    if (const auto* v = o.find("UIAlpha")) send(obj, "setAlpha:", nibNumber(*v));
+    if (const auto* v = o.find("UIHidden")) send(obj, "setHidden:", static_cast<uint32_t>(v->i != 0));
+    if (const auto* v = o.find("UITag")) send(obj, "setTag:", static_cast<int64_t>(v->i));
+    if (const auto* v = o.find("UIClipsToBounds")) send(obj, "setClipsToBounds:", static_cast<uint32_t>(v->i != 0));
+    if (isKindOf(obj, gLabel)) {
+        if (void* t = nibString(o.find("UIText"))) send(obj, "setText:", t);
+        if (void* c = nibColorRef(b, o.find("UITextColor"))) send(obj, "setTextColor:", c);
+        if (const auto* fv = o.find("UIFont"))
+            if (fv->type == 10 && fv->ref < b.ar.objects.size())
+                if (const auto* sz = nibFindDeep(b, b.ar.objects[fv->ref], "UIFontPointSize"))
+                    send(obj, "setFont:", send<void*>(gFont, "systemFontOfSize:", nibNumber(*sz)));
+        if (const auto* v = o.find("UITextAlignment")) send(obj, "setTextAlignment:", static_cast<int64_t>(v->i));
+    }
+    if (isKindOf(obj, gButton)) {
+        if (const auto* t = nibFindDeep(b, o, "UITitle"))
+            if (void* s = nibString(t)) send(obj, "setTitle:forState:", s, static_cast<uint64_t>(0));
+        if (const auto* sc = nibFindDeep(b, o, "UITitleColor"))
+            if (void* c = nibColorRef(b, sc)) send(obj, "setTitleColor:forState:", c, static_cast<uint64_t>(0));
+    }
+    if (isKindOf(obj, gScrollV))
+        if (const auto* cs = o.find("UIContentSize")) {
+            double s[2];
+            if (nibNumbers(cs->data, 2, s)) send(obj, "setContentSize:", Size{s[0], s[1]});
+        }
+}
+
+bool nibSkipClass(const std::string& cn) { return cn == "UIProxyObject" || cn.empty() || cn.compare(0, 2, "NS") == 0; }
+
+void* nibBuild(NibBuild& b, uint32_t idx) {
+    if (idx >= b.ar.objects.size() || b.depth > 40) return nullptr;
+    if (b.done[idx]) return b.inst[idx];
+    b.done[idx] = 1;
+    const nib::Object& o = b.ar.objects[idx];
+    const std::string& cn = o.cls;
+    if (cn == "UIColor") return b.inst[idx] = nibColor(o);
+    if (nibSkipClass(cn)) return nullptr;
+    Class cls = lookUpClass(cn);
+    if (!cls) {
+        b.unknown[cn]++;
+        b.failedClasses++;
+        return nullptr;
+    }
+    b.depth++;
+    void* obj = send<void*>(send<void*>(cls, "alloc"), "init");
+    autoreleaseObj(obj);
+    b.inst[idx] = obj;
+    if (isKindOf(obj, gView)) {
+        b.views++;
+        nibApplyView(b, obj, o);
+        for (uint32_t sub : nibList(b, o.find("UISubviews"))) {
+            void* sv = nibBuild(b, sub);
+            if (sv && isKindOf(sv, gView)) send(obj, "addSubview:", sv);
+        }
+    } else if (isKindOf(obj, gVC)) {
+        if (const auto* v = o.find("UIView"))
+            if (v->type == 10)
+                if (void* view = nibBuild(b, v->ref))
+                    if (isKindOf(view, gView)) gPendingViews[obj] = retainObj(view);
+        if (const auto* t = nibFindDeep(b, o, "UITitle"))
+            if (void* s = nibString(t)) send(obj, "setTitle:", s);
+    }
+    b.depth--;
+    return obj;
+}
+
+std::string nibText(const nib::Value* v) {
+    if (!v || v->type != 8) return {};
+    std::string s = v->data;
+    while (!s.empty() && s.back() == 0) s.pop_back();
+    return s;
+}
+
+void nibSetProperty(void* obj, const std::string& prop, void* value) {
+    if (!obj || prop.empty()) return;
+    std::string setter = "set";
+    setter += static_cast<char>(std::toupper(static_cast<unsigned char>(prop[0])));
+    setter += prop.substr(1) + ":";
+    if (responds(obj, setter.c_str())) {
+        send(obj, setter.c_str(), value);
+        return;
+    }
+    if (setIvarByName(obj, "_" + prop, value) || setIvarByName(obj, prop, value)) return;
+    nib::log("  outlet '" + prop + "' on " + classNameOf(*static_cast<Class*>(obj)) + " could not be set");
+}
+
+// Wires outlets and actions of a nib; `owner` stands in for File's Owner.
+void nibConnect(NibBuild& b, void* owner) {
+    if (b.ar.objects.empty()) return;
+    const auto* conns = b.ar.objects[0].find("UINibConnectionsKey");
+    int outlets = 0, actions = 0;
+    for (uint32_t c : nibList(b, conns)) {
+        const nib::Object& co = b.ar.objects[c];
+        const auto* src = co.find("UISource");
+        const auto* dst = co.find("UIDestination");
+        if (!src || !dst || src->type != 10 || dst->type != 10) continue;
+        auto resolve = [&](uint32_t i) -> void* {
+            if (i < b.ar.objects.size() && b.ar.objects[i].cls == "UIProxyObject") return owner;
+            return nibBuild(b, i);
+        };
+        void* s = resolve(src->ref);
+        void* d = resolve(dst->ref);
+        const std::string label = nibText(co.find("UILabel"));
+        if (co.cls == "UIRuntimeOutletConnection") {
+            if (s && d) {
+                nibSetProperty(s, label, d);
+                ++outlets;
+            }
+        } else if (co.cls == "UIRuntimeEventConnection") {
+            if (s && d && responds(s, "addTarget:action:forControlEvents:")) {
+                const auto* mask = co.find("UIEventMask");
+                send(s, "addTarget:action:forControlEvents:", d, S(label.c_str()), static_cast<uint64_t>(mask ? mask->i : 64));
+                ++actions;
+            }
+        }
+    }
+    nib::log("  connections: " + std::to_string(outlets) + " outlets, " + std::to_string(actions) + " actions");
+}
+
+void nibDump(const nib::Archive& ar, const std::string& name) {
+    nib::log("  [" + name + "] " + std::to_string(ar.objects.size()) + " objects");
+    for (size_t i = 0; i < ar.objects.size() && i < 40; ++i) {
+        std::string l = "    #" + std::to_string(i) + " " + ar.objects[i].cls + ":";
+        for (const auto& v : ar.objects[i].values) {
+            l += " " + v.key;
+            if (v.type == 10) l += "->" + std::to_string(v.ref);
+            else if (v.type == 8) l += "(data" + std::to_string(v.data.size()) + ")";
+        }
+        if (l.size() > 400) l.resize(400);
+        nib::log(l);
+    }
+}
+
+bool nibLoadArchive(const std::string& path, nib::Archive& ar) {
+    const auto* f = nib::bundleFile(path);
+    if (!f) return false;
+    std::string err;
+    if (!nib::parse(f->data(), f->size(), ar, &err)) {
+        nib::log("  cannot parse " + path + ": " + err);
+        return false;
+    }
+    return true;
+}
+
+void* nibLoadController(const std::string& sb, const std::string& ident, const analysis::Plist* map, int depth);
+
+void* nibLoadControllerNib(const std::string& sb, const std::string& nibName, const std::string& ident, const analysis::Plist* map, int depth) {
+    NibBuild b;
+    b.name = nibName;
+    if (!nibLoadArchive(sb + "/" + nibName + ".nib", b.ar)) {
+        nib::log("  missing nib " + sb + "/" + nibName + ".nib");
+        return nullptr;
+    }
+    nibDump(b.ar, nibName);
+    b.inst.assign(b.ar.objects.size(), nullptr);
+    b.done.assign(b.ar.objects.size(), 0);
+    void* vc = nullptr;
+    for (uint32_t i = 0; i < b.ar.objects.size() && !vc; ++i) {
+        const std::string& cn = b.ar.objects[i].cls;
+        if (nibSkipClass(cn)) continue;
+        Class c = lookUpClass(cn);
+        // is it a view controller class? walk the superclass chain
+        bool isVc = false;
+        for (Class k = c; k; k = k->superclass)
+            if (k == gVC) isVc = true;
+        if (isVc) vc = nibBuild(b, i);
+    }
+    if (!vc) {
+        nib::log("  no view controller found in " + nibName);
+        return nullptr;
+    }
+    if (!gPendingViews.count(vc)) {  // the view may live in a separate file: <nib>-view-<id>.nib
+        for (const auto& path : nib::bundleList(sb + "/" + nibName + "-view-")) {
+            NibBuild vb;
+            if (!nibLoadArchive(path, vb.ar)) continue;
+            nibDump(vb.ar, path.substr(sb.size() + 1));
+            vb.inst.assign(vb.ar.objects.size(), nullptr);
+            vb.done.assign(vb.ar.objects.size(), 0);
+            for (uint32_t i = 0; i < vb.ar.objects.size(); ++i) {
+                if (nibSkipClass(vb.ar.objects[i].cls) || !lookUpClass(vb.ar.objects[i].cls)) continue;
+                void* v = nibBuild(vb, i);
+                if (v && isKindOf(v, gView)) {
+                    gPendingViews[vc] = retainObj(v);
+                    nibConnect(vb, vc);
+                    nib::log("  view from " + path.substr(sb.size() + 1) + ": " + std::to_string(vb.views) + " views");
+                    break;
+                }
+            }
+            if (gPendingViews.count(vc)) break;
+        }
+    }
+    nibConnect(b, vc);
+    if (map && depth < 6 && isKindOf(vc, gNavVC)) {  // navigation controllers name their root by identifier
+        for (const auto& ob : b.ar.objects)
+            for (const auto& v : ob.values) {
+                const std::string s = nibText(&v);
+                if (s.empty() || s == ident || !map->get(s)) continue;
+                if (void* child = nibLoadController(sb, s, map, depth + 1)) {
+                    send(vc, "setViewControllers:animated:", nsArrayMake({child}), 0u);
+                    nib::log("  navigation root: " + s);
+                    return vc;
+                }
+            }
+    }
+    nib::log("  built " + std::to_string(b.views) + " views, " + std::to_string(b.failedClasses) + " objects of unknown classes");
+    for (const auto& kv : b.unknown) nib::log("  unknown class in nib: " + kv.first);
+    return vc;
+}
+
+void* nibLoadController(const std::string& sb, const std::string& ident, const analysis::Plist* map, int depth) {
+    std::string nibName = ident;
+    if (map)
+        if (const auto* v = map->get(ident))
+            if (v->type == analysis::Plist::Type::String) nibName = v->text;
+    return nibLoadControllerNib(sb, nibName, ident, map, depth);
+}
+
+struct StoryboardInfo {
+    analysis::Plist info;
+    std::string dir, entry;
+    bool ok = false;
+};
+
+StoryboardInfo nibOpenStoryboard(const std::string& name) {
+    StoryboardInfo si;
+    si.dir = name + ".storyboardc";
+    const auto* f = nib::bundleFile(si.dir + "/Info.plist");
+    if (!f) {
+        nib::log("storyboard '" + name + "' is not in the bundle");
+        return si;
+    }
+    std::string err;
+    if (!analysis::parsePlist(f->data(), f->size(), si.info, &err)) {
+        nib::log("cannot read " + si.dir + "/Info.plist: " + err);
+        return si;
+    }
+    si.entry = si.info.stringOr("UIStoryboardDesignatedEntryPointIdentifier");
+    si.ok = true;
+    std::string keys;
+    for (const auto& k : si.info.keys) keys += " " + k;
+    nib::log("storyboard " + si.dir + ": keys:" + keys + "; entry '" + si.entry + "'");
+    return si;
+}
+
+void* nibStoryboardController(const std::string& name, const std::string& ident /* empty = initial */) {
+    StoryboardInfo si = nibOpenStoryboard(name);
+    if (!si.ok) return nullptr;
+    const std::string id = ident.empty() ? si.entry : ident;
+    if (id.empty()) return nullptr;
+    return nibLoadController(si.dir, id, si.info.get("UIViewControllerIdentifiersToNibNames"), 0);
+}
+
+std::string mainStoryboardName() {
+    const auto* f = nib::bundleFile("Info.plist");
+    if (!f) return {};
+    analysis::Plist p;
+    std::string err;
+    if (!analysis::parsePlist(f->data(), f->size(), p, &err)) return {};
+    std::string n = p.stringOr("UIMainStoryboardFile~iphone");
+    if (n.empty()) n = p.stringOr("UIMainStoryboardFile");
+    return n;
+}
+
 // ------------------------------------------------------------ UIViewController --
 
 extern "C" {
 void* vc_init(void* s, SEL) { return s; }
 void* vc_initNib(void* s, SEL, void*, void*) { return s; }
 void vc_loadView(void* s, SEL) {
+    if (auto it = gPendingViews.find(s); it != gPendingViews.end()) {
+        setObj(&static_cast<VC*>(s)->view, it->second);
+        releaseObj(it->second);
+        gPendingViews.erase(it);
+        return;
+    }
     View* v = static_cast<View*>(send<void*>(send<void*>(gView, "alloc"), "initWithFrame:", Rect{0, 0, H().widthPt, H().heightPt}));
     setObj(&static_cast<VC*>(s)->view, v);
     releaseObj(v);
@@ -978,6 +1356,20 @@ extern "C" int ilayer_UIApplicationMain(int, char**, void* principal, void* dele
         void* d = send<void*>(send<void*>(dc, "alloc"), "init");
         setObj(&app->delegate, d);
         releaseObj(d);
+    }
+    if (const std::string sbName = mainStoryboardName(); !sbName.empty()) {
+        // Info.plist names a main storyboard: UIKit builds the window and the initial view controller itself.
+        if (void* vc = nibStoryboardController(sbName, "")) {
+            void* w = send<void*>(send<void*>(gWindow, "alloc"), "initWithFrame:", Rect{0, 0, H().widthPt, H().heightPt});
+            send(w, "setRootViewController:", vc);
+            if (void* d = app->delegate) {
+                if (responds(d, "setWindow:")) send(d, "setWindow:", w);
+                else setIvarByName(d, "_window", w);
+            }
+            send(w, "makeKeyAndVisible");
+        } else {
+            nib::log("the main storyboard '" + sbName + "' produced no view controller");
+        }
     }
     if (void* d = app->delegate) {
         if (responds(d, "application:didFinishLaunchingWithOptions:")) send<int>(d, "application:didFinishLaunchingWithOptions:", app, nullptr);
@@ -1382,6 +1774,21 @@ void alert_dealloc(void* s, SEL) {
 }
 }  // extern "C"
 
+struct Storyboard { Class isa; void* name; };
+void* sb_withName(void* cls, SEL, void* name, void*) {
+    Storyboard* sb = static_cast<Storyboard*>(allocInstance(static_cast<Class>(cls)));
+    sb->name = name ? retainObj(name) : nullptr;
+    return autoreleaseObj(sb);
+}
+void* sb_initial(void* s, SEL) {
+    Storyboard* sb = static_cast<Storyboard*>(s);
+    return sb->name ? nibStoryboardController(nsStringValue(sb->name), "") : nullptr;
+}
+void* sb_byId(void* s, SEL, void* ident) {
+    Storyboard* sb = static_cast<Storyboard*>(s);
+    return sb->name && ident ? nibStoryboardController(nsStringValue(sb->name), nsStringValue(ident)) : nullptr;
+}
+
 void definePlaceholderViews() {
     Class cView = gView;
     gScrollV = defineNativeClass("UIScrollView", cView, sizeof(Scroll));
@@ -1444,6 +1851,12 @@ void definePlaceholderViews() {
     for (const char* n : {"UITabBarController", "UITableViewController", "UICollectionViewController", "UISplitViewController", "UIPageViewController"})
         defineNativeClass(n, gVC, sizeof(VC));
 
+    {
+        Class sbc = defineNativeClass("UIStoryboard", lookUpClass("NSObject"), sizeof(Storyboard));
+        addNativeClassMethod(sbc, "storyboardWithName:bundle:", P(sb_withName));
+        addNativeMethod(sbc, "instantiateInitialViewController", P(sb_initial));
+        addNativeMethod(sbc, "instantiateViewControllerWithIdentifier:", P(sb_byId));
+    }
     gAlertAction = defineNativeClass("UIAlertAction", lookUpClass("NSObject"), sizeof(AlertAction));
     addNativeClassMethod(gAlertAction, "actionWithTitle:style:handler:", P(aa_make));
     addNativeMethod(gAlertAction, "title", P(aa_title));
@@ -1491,6 +1904,9 @@ void defineAll() {
 
     // UIFont
     addNativeClassMethod(gFont, "systemFontOfSize:", P(font_system));
+    addNativeClassMethod(gFont, "systemFontSize", P(font_sysSize));
+    addNativeClassMethod(gFont, "labelFontSize", P(font_sysSize));
+    addNativeClassMethod(gFont, "buttonFontSize", P(font_sysSize));
     addNativeClassMethod(gFont, "italicSystemFontOfSize:", P(font_system));
     addNativeClassMethod(gFont, "boldSystemFontOfSize:", P(font_bold));
     addNativeClassMethod(gFont, "systemFontOfSize:weight:", P(font_weight));
@@ -1744,6 +2160,7 @@ using objc::detail::H;
 void hostReset() {
     // Views of an unloaded program are leaked on purpose: releasing them could call its code.
     objc::detail::gWindows.clear();
+    objc::detail::gPendingViews.clear();
     objc::detail::gAppObj = nullptr;
     objc::detail::gTouchView = nullptr;
     auto& h = H();

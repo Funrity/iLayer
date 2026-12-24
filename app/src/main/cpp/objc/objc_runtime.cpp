@@ -1007,3 +1007,33 @@ void ilayer_objc_msgSendSuper2() { std::abort(); }
 }
 
 #endif
+
+namespace ilayer::objc::detail {
+// Stores a retained object into the named ivar of a compiled class (searching up the superclass chain).
+bool setIvarByName(void* obj, const std::string& name, void* value) {
+    if (!obj) return false;
+    for (Class c = *static_cast<Class*>(obj); c; c = c->superclass) {
+        if (!c->bits) continue;  // native classes carry no ivar metadata
+        const char* ro = reinterpret_cast<const char*>(c->bits & ~static_cast<uintptr_t>(7));
+        const char* il = static_cast<const char*>(ptrAt(ro + 48));
+        if (!il) continue;
+        uint32_t entsize, count;
+        std::memcpy(&entsize, il, 4);
+        std::memcpy(&count, il + 4, 4);
+        entsize &= ~3u;
+        if (entsize < 32) continue;
+        for (uint32_t i = 0; i < count; ++i) {
+            const char* ent = il + 8 + static_cast<size_t>(i) * entsize;
+            const int32_t* offp = static_cast<const int32_t*>(ptrAt(ent));
+            const char* nm = static_cast<const char*>(ptrAt(ent + 8));
+            if (!offp || !nm || name != nm) continue;
+            void** slot = reinterpret_cast<void**>(static_cast<char*>(obj) + *offp);
+            void* old = *slot;
+            *slot = value ? retainObj(value) : nullptr;
+            if (old) releaseObj(old);
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace ilayer::objc::detail
