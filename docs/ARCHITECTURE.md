@@ -216,3 +216,11 @@ Apps from a firmware import far more than we implement. Instead of dying at the 
 * small Foundation additions: NSBundle (empty), NSURL, NSUserDefaults (memory), NSDate, NSError, NSData, `setenv`.
 
 This is a heuristic: a program that depends on a stubbed class for real work will misbehave, not crash.
+
+## Third-party IPAs (Stage 7, 0.9.0)
+
+- **Lenient messaging**: in exploration runs an unrecognized selector returns nil and is logged ("Messages nobody answered") instead of aborting.
+- **foundation_more.cpp**: NSNotificationCenter, NSSet, NSLock, NSFileManager (minimal), CF shims, and framework string constants (`NSFontAttributeName`, `…Notification` etc.) resolved to NSString slots.
+- **UIKit additions**: UIScrollView with drag scrolling, UIImageView, placeholder views, tap gestures, UINavigationController, present/dismiss, UIAlertController/UIAlertAction.
+- Not implemented yet: UIImage, nib/storyboard loading, UITableView content, CoreData, NSURLSession, threads/operation queues, Swift.
+- Guest-code paths of these additions are exercised only by native host tests, not by ARM64 guest tests.

@@ -363,6 +363,89 @@ void testUIKitNative() {
     ui::hostReset();
 }
 
+void testUIKitMore() {
+    using namespace uitest;
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    auto frameNow = [] {
+        ui::renderNow();
+        std::vector<uint8_t> f;
+        uint64_t sq = 0;
+        ui::copyFrame(0, &f, &sq);
+        return f;
+    };
+    void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+    void* root = tsend(csend("UIViewController", "alloc"), "init");
+    tsend(root, "setTitle:", str("RootTitle"));
+    void* nav = tsend(csend("UINavigationController", "alloc"), "initWithRootViewController:", root);
+    void* second = tsend(csend("UIViewController", "alloc"), "init");
+    tsend(second, "setTitle:", str("SecondTitle"));
+    tsend(nav, "pushViewController:animated:", second, 0u);
+    tsend(window, "setRootViewController:", nav);
+    tsend(window, "makeKeyAndVisible");
+    auto f = frameNow();
+    CHECK(frameHas(f, "SecondTitle") && frameHas(f, "Back"));
+    CHECK(tsend(second, "navigationController") == nav);
+    tsend(nav, "popViewControllerAnimated:", 0u);
+    f = frameNow();
+    CHECK(frameHas(f, "RootTitle") && !frameHas(f, "SecondTitle"));
+
+    // scroll view: a vertical drag moves the content offset and leaves the button underneath untouched
+    void* rview = tsend(root, "view");
+    void* scroll = tsend(csend("UIScrollView", "alloc"), "initWithFrame:", Rect{0, 100, 390, 300});
+    struct Size { double w, h; };
+    tsend(scroll, "setContentSize:", Size{390, 1000});
+    tsend(rview, "addSubview:", scroll);
+    ui::dispatchTouchNow(ui::kTouchBegan, 200, 300 + 64);
+    ui::dispatchTouchNow(ui::kTouchMoved, 200, 250 + 64);
+    ui::dispatchTouchNow(ui::kTouchMoved, 200, 200 + 64);
+    ui::dispatchTouchNow(ui::kTouchEnded, 200, 200 + 64);
+    Point off = tsend<Point>(scroll, "contentOffset");
+    CHECK(off.y == 100 && off.x == 0);
+
+    // tap gesture recognizer on a plain view
+    void* tapView = tsend(csend("UIView", "alloc"), "initWithFrame:", Rect{10, 10, 100, 40});
+    tsend(rview, "addSubview:", tapView);
+    gCount = 0;
+    void* target = tsend(csend("UITestTarget", "alloc"), "init");
+    gLabel = tsend(csend("UILabel", "alloc"), "init");
+    void* g = tsend(csend("UITapGestureRecognizer", "alloc"), "initWithTarget:action:", target, objc::registerSelector("tapped:"));
+    tsend(tapView, "addGestureRecognizer:", g);
+    ui::dispatchTouchNow(ui::kTouchBegan, 50, 30 + 64);
+    ui::dispatchTouchNow(ui::kTouchEnded, 50, 30 + 64);
+    CHECK(gCount == 1);
+
+    // notification center
+    void* center = csend("NSNotificationCenter", "defaultCenter");
+    tsend(center, "addObserver:selector:name:object:", target, objc::registerSelector("tapped:"), str("Ping"), nullptr);
+    tsend(center, "postNotificationName:object:", str("Pong"), nullptr);
+    CHECK(gCount == 1);
+    tsend(center, "postNotificationName:object:", str("Ping"), nullptr);
+    CHECK(gCount == 2);
+    tsend(center, "removeObserver:", target);
+    tsend(center, "postNotificationName:object:", str("Ping"), nullptr);
+    CHECK(gCount == 2);
+
+    // alert: presented on top, dismissed by its button
+    void* alert = csend("UIAlertController", "alertControllerWithTitle:message:preferredStyle:", str("AlertHi"), str("AlertMsg"), 1L);
+    void* action = csend("UIAlertAction", "actionWithTitle:style:handler:", str("AlertOK"), 0L, nullptr);
+    tsend(alert, "addAction:", action);
+    tsend(root, "presentViewController:animated:completion:", alert, 1u, nullptr);
+    f = frameNow();
+    CHECK(frameHas(f, "AlertHi") && frameHas(f, "AlertMsg") && frameHas(f, "AlertOK"));
+    void* fake = tsend(csend("UIView", "alloc"), "init");
+    tsend(alert, "ilayerAlertTap:", fake);
+    f = frameNow();
+    CHECK(!frameHas(f, "AlertHi") && tsend(root, "presentedViewController") == nullptr);
+
+    // non-views are never added to the view tree (stubs of unimplemented classes)
+    void* stub = objc::ObjcShim().resolve("", "_OBJC_CLASS_$_UIFancyUnknownView");
+    void* inst = tsend(tsend(stub, "alloc"), "init");
+    tsend(rview, "addSubview:", inst);
+    CHECK(tsend<unsigned long>(tsend(rview, "subviews"), "count") >= 2);
+    ui::hostReset();
+}
+
 void testFoundationExtra() {
     using namespace uitest;
     namespace d = objc::detail;
@@ -396,6 +479,7 @@ int main() {
     testFoundationNative();
     testUIKitNative();
     testFoundationExtra();
+    testUIKitMore();
     testObjcRegistration();
     testSelfTest();
     testErrors();

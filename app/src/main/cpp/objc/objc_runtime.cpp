@@ -85,16 +85,35 @@ R send(void* self, SEL s) {
     return reinterpret_cast<R (*)(void*, SEL)>(lookupForSend(self, s))(self, s);
 }
 
-[[noreturn]] void fatalUnrecognized(void* self, SEL s) {
+std::atomic<bool> g_lenientMsgs{false};
+std::mutex g_lenientMu;
+std::vector<std::pair<std::string, int>> g_lenientLog;
+
+std::string describeSend(void* self, SEL s) {
     const Class c = isaOf(self);
     const ClassInfo* ci = infoOf(c);
+    if (ci && ci->meta) return "+[" + classNameOf(static_cast<Class>(self)) + " " + (s ? s : "?") + "]";
+    return "-[" + (ci ? ci->name : std::string("?")) + " " + (s ? s : "?") + "]";
+}
+
+[[noreturn]] void fatalUnrecognized(void* self, SEL s) {
     std::string msg = "unrecognized selector sent to ";
-    if (ci && ci->meta) msg += "class +[" + classNameOf(static_cast<Class>(self)) + " " + (s ? s : "?") + "]";
-    else msg += "instance -[" + (ci ? ci->name : std::string("?")) + " " + (s ? s : "?") + "]";
+    const std::string d = describeSend(self, s);
+    msg += d[0] == '+' ? "class " : "instance ";
+    msg += d;
     loader::guestFatal(msg);
 }
 
-extern "C" void* ilayer_objc_unrecognized(void* self, SEL s) { fatalUnrecognized(self, s); }
+// Lenient mode (programs run for exploration): an unknown message is recorded and answers nil.
+extern "C" void* ilayer_objc_unrecognized(void* self, SEL s) {
+    if (!g_lenientMsgs.load()) fatalUnrecognized(self, s);
+    const std::string d = describeSend(self, s);
+    std::lock_guard<std::mutex> lk(g_lenientMu);
+    for (auto& e : g_lenientLog)
+        if (e.first == d) { ++e.second; return nullptr; }
+    if (g_lenientLog.size() < 500) g_lenientLog.emplace_back(d, 1);
+    return nullptr;
+}
 extern "C" void* ilayer_objc_nilreturn(void*, SEL) { return nullptr; }
 std::vector<std::string> g_stubbedClasses;
 
@@ -840,6 +859,20 @@ Class defineNativeClass(const char* name, Class super, uint32_t instanceSize) {
     mk(meta, true, sizeof(ObjcClass));
     st().byName[name] = cls;
     return cls;
+}
+
+void setLenientMessages(bool on) {
+    if (on) {
+        std::lock_guard<std::mutex> lk(g_lenientMu);
+        g_lenientLog.clear();
+    }
+    g_lenientMsgs.store(on);
+}
+std::vector<std::string> lenientMessageLog() {
+    std::lock_guard<std::mutex> lk(g_lenientMu);
+    std::vector<std::string> out;
+    for (const auto& e : g_lenientLog) out.push_back(e.first + " x" + std::to_string(e.second));
+    return out;
 }
 
 Class makeStubClass(const std::string& name) {

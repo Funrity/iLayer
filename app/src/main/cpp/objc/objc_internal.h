@@ -17,6 +17,10 @@ void addNativeClassMethod(Class cls, const char* name, void* fn);  // class meth
 
 // Placeholder for a framework class we do not implement (UIKit/Foundation/SafariServices...): every
 // message it does not know returns nil, so programs get further instead of dying. Listed for the report.
+// Lenient messaging: unknown selectors answer nil and are logged ("-[Class sel] xN") instead of crashing.
+void setLenientMessages(bool on);
+std::vector<std::string> lenientMessageLog();
+
 Class makeStubClass(const std::string& name);
 std::vector<std::string> stubbedClasses();
 
@@ -43,12 +47,15 @@ void* nsStringMake(const std::string& utf8);
 bool nsIsString(void* obj);
 void* nsArrayMake(const std::vector<void*>& items);
 
+void initFoundationMore();
+void* foundationMoreResolve(const std::string& symbol);
 void initFoundationExtra();                              // foundation_extra.cpp
 void* foundationExtraResolve(const std::string& symbol);
 
 // UIKit (ui/uikit.cpp)
 void initUIKit();
 void publishFrameForTests();
+void handleTouchForTests(int phase, double x, double y);
 void* uikitResolve(const std::string& symbol);  // nullptr when unknown
 
 // printf-style formatting used by NSLog / stringWithFormat: (exposed for tests).

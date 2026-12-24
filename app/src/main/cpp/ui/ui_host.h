@@ -35,5 +35,7 @@ void postQuit(int exitCode);
 // Tests: runs queued work on the calling thread instead of the UIApplicationMain loop.
 // Renders the current window hierarchy into a display list and publishes it.
 void renderNow();
+// Tests: delivers a touch synchronously on the calling thread.
+void dispatchTouchNow(int phase, double x, double y);
 
 }  // namespace ilayer::ui

@@ -1,0 +1,271 @@
+// Foundation, part three: what third-party apps touch during launch. NSNotificationCenter (real),
+// NSSet, NSMutableData, NSLock, NSFileManager (no real file system), CoreFoundation shims, and
+// string constants for well-known framework keys.
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "objc_internal.h"
+
+namespace ilayer::objc::detail {
+namespace {
+
+template <typename F>
+void* P(F f) { return reinterpret_cast<void*>(f); }
+SEL S(const char* n) { return registerSelector(n); }
+template <typename R = void*, typename... A>
+R send(void* o, const char* name, A... a) {
+    SEL s = S(name);
+    return reinterpret_cast<R (*)(void*, SEL, A...)>(lookupForSendImp(o, s))(o, s, a...);
+}
+void setObj(void** slot, void* v) {
+    if (*slot == v) return;
+    void* old = *slot;
+    *slot = v ? retainObj(v) : nullptr;
+    if (old) releaseObj(old);
+}
+void callBlock1(void* blk, void* a) {
+    if (blk) reinterpret_cast<void (*)(void*, void*)>(*reinterpret_cast<void**>(static_cast<char*>(blk) + 16))(blk, a);
+}
+
+// ------------------------------------------------------------ notifications --
+
+struct Note { Class isa; void* name; void* object; void* info; };
+struct Observer { void* observer; SEL sel; void* name; void* object; void* block; void* token; };
+struct Center { Class isa; };
+struct Token { Class isa; };
+Class gNote, gCenter, gToken, gSet, gData2, gLock, gFm;
+std::vector<Observer> gObservers;
+
+extern "C" {
+void* nc_default(void* cls, SEL) {
+    static void* c = nullptr;
+    if (!c) c = allocInstance(static_cast<Class>(cls));
+    return c;
+}
+void nc_add(void* self, SEL, void* obs, SEL sel, void* name, void* object) {
+    Observer o{obs, sel, name ? retainObj(name) : nullptr, object, nullptr, nullptr};
+    gObservers.push_back(o);
+}
+void* nc_addBlock(void* self, SEL, void* name, void* object, void* queue, void* blk) {
+    void* token = allocInstance(gToken);
+    Observer o{token, nullptr, name ? retainObj(name) : nullptr, object, blockRetain(blk), token};
+    gObservers.push_back(o);
+    return autoreleaseObj(token);
+}
+void nc_removeAll(void*, SEL, void* obs) {
+    for (size_t i = 0; i < gObservers.size();) {
+        if (gObservers[i].observer == obs) {
+            if (gObservers[i].name) releaseObj(gObservers[i].name);
+            if (gObservers[i].block) blockRelease(gObservers[i].block);
+            gObservers.erase(gObservers.begin() + static_cast<long>(i));
+        } else ++i;
+    }
+}
+void nc_remove(void* self, SEL, void* obs, void* name, void* object) {
+    for (size_t i = 0; i < gObservers.size();) {
+        const Observer& o = gObservers[i];
+        const bool nameOk = !name || (o.name && nsStringValue(o.name) == nsStringValue(name));
+        if (o.observer == obs && nameOk && (!object || o.object == object)) {
+            if (o.name) releaseObj(o.name);
+            if (o.block) blockRelease(o.block);
+            gObservers.erase(gObservers.begin() + static_cast<long>(i));
+        } else ++i;
+    }
+}
+void nc_post(void* self, SEL, void* note) {
+    Note* n = static_cast<Note*>(note);
+    const std::string name = n->name ? nsStringValue(n->name) : std::string();
+    const std::vector<Observer> copy = gObservers;  // handlers may add/remove observers
+    for (const Observer& o : copy) {
+        if (o.name && nsStringValue(o.name) != name) continue;
+        if (o.object && n->object && o.object != n->object) continue;
+        if (o.block) callBlock1(o.block, note);
+        else if (o.sel) {
+            if (o.sel[std::strlen(o.sel) - 1] == ':') send(o.observer, o.sel, note);
+            else send(o.observer, o.sel);
+        }
+    }
+}
+void* note_make(void* cls, SEL, void* name, void* object, void* info) {
+    Note* n = static_cast<Note*>(allocInstance(static_cast<Class>(cls)));
+    setObj(&n->name, name);
+    n->object = object;
+    setObj(&n->info, info);
+    return autoreleaseObj(n);
+}
+void nc_postName(void* self, SEL, void* name, void* object) { nc_post(self, nullptr, note_make(gNote, nullptr, name, object, nullptr)); }
+void nc_postNameInfo(void* self, SEL, void* name, void* object, void* info) { nc_post(self, nullptr, note_make(gNote, nullptr, name, object, info)); }
+void* note_name(void* s, SEL) { return static_cast<Note*>(s)->name; }
+void* note_object(void* s, SEL) { return static_cast<Note*>(s)->object; }
+void* note_info(void* s, SEL) { return static_cast<Note*>(s)->info; }
+void note_dealloc(void* s, SEL) {
+    setObj(&static_cast<Note*>(s)->name, nullptr);
+    setObj(&static_cast<Note*>(s)->info, nullptr);
+    nsobjectDealloc(s);
+}
+
+// ------------------------------------------------------------------ NSSet --
+struct Set { Class isa; void* arr; };
+void* set_init(void* s, SEL) {
+    Set* x = static_cast<Set*>(s);
+    if (!x->arr) x->arr = send<void*>(send<void*>(lookUpClass("NSMutableArray"), "alloc"), "init");
+    return s;
+}
+void* set_new(void* cls, SEL) { return autoreleaseObj(set_init(allocInstance(static_cast<Class>(cls)), nullptr)); }
+void* set_withArray(void* cls, SEL, void* array) {
+    void* s = set_new(cls, nullptr);
+    const unsigned long n = array ? send<unsigned long>(array, "count") : 0;
+    for (unsigned long i = 0; i < n; ++i) {
+        void* o = send<void*>(array, "objectAtIndex:", i);
+        if (!send<int>(static_cast<Set*>(s)->arr, "containsObject:", o)) send(static_cast<Set*>(s)->arr, "addObject:", o);
+    }
+    return s;
+}
+void* set_withObject(void* cls, SEL, void* o) {
+    void* s = set_new(cls, nullptr);
+    if (o) send(static_cast<Set*>(s)->arr, "addObject:", o);
+    return s;
+}
+void set_add(void* s, SEL, void* o) {
+    if (!o) return;
+    set_init(s, nullptr);
+    if (!send<int>(static_cast<Set*>(s)->arr, "containsObject:", o)) send(static_cast<Set*>(s)->arr, "addObject:", o);
+}
+void set_remove(void* s, SEL, void* o) { if (static_cast<Set*>(s)->arr && o) send(static_cast<Set*>(s)->arr, "removeObject:", o); }
+void set_removeAll(void* s, SEL) { if (static_cast<Set*>(s)->arr) send(static_cast<Set*>(s)->arr, "removeAllObjects"); }
+int set_contains(void* s, SEL, void* o) { return static_cast<Set*>(s)->arr && o && send<int>(static_cast<Set*>(s)->arr, "containsObject:", o); }
+unsigned long set_count(void* s, SEL) { return static_cast<Set*>(s)->arr ? send<unsigned long>(static_cast<Set*>(s)->arr, "count") : 0; }
+void* set_all(void* s, SEL) { set_init(s, nullptr); return static_cast<Set*>(s)->arr; }
+void* set_any(void* s, SEL) { return set_count(s, nullptr) ? send<void*>(static_cast<Set*>(s)->arr, "objectAtIndex:", 0UL) : nullptr; }
+unsigned long set_enum(void* s, SEL, void* state, void* objs, unsigned long n) {
+    set_init(s, nullptr);
+    return send<unsigned long>(static_cast<Set*>(s)->arr, "countByEnumeratingWithState:objects:count:", state, objs, n);
+}
+void set_dealloc(void* s, SEL) { setObj(&static_cast<Set*>(s)->arr, nullptr); nsobjectDealloc(s); }
+}  // extern "C"
+
+// ------------------------------------------------------------ misc classes --
+struct Lock { Class isa; };
+extern "C" {
+void lock_noop(void*, SEL) {}
+int lock_try(void*, SEL) { return 1; }
+
+void* fm_default(void* cls, SEL) {
+    static void* f = nullptr;
+    if (!f) f = allocInstance(static_cast<Class>(cls));
+    return f;
+}
+int fm_no(void*, SEL, void*) { return 0; }
+int fm_yes2(void*, SEL, void*, void*) { return 1; }
+int fm_createDir(void*, SEL, void*, uint32_t, void*, void*) { return 1; }
+void* fm_emptyArray(void*, SEL, void*, void*) { return nsArrayMake({}); }
+void* fm_urls(void*, SEL, long, unsigned long) { return nsArrayMake({}); }
+
+void* ilayer_NSSearchPath(long dir, unsigned long, uint32_t) {
+    const char* p = dir == 9 ? "/var/mobile/Documents" : dir == 5 ? "/var/mobile/Library" : dir == 13 ? "/var/mobile/Library/Caches" : "/var/mobile/Library";
+    return nsArrayMake({nsStringMake(p)});
+}
+void* ilayer_NSTemporaryDirectory() { return nsStringMake("/tmp/"); }
+void* ilayer_CFRetain(void* o) { return o ? retainObj(o) : nullptr; }
+void ilayer_CFRelease(void* o) { if (o) releaseObj(o); }
+void* ilayer_CFDictionaryGetValue(void* d, void* k) { return d ? send<void*>(d, "objectForKey:", k) : nullptr; }
+void ilayer_CFDictionarySetValue(void* d, void* k, void* v) { if (d) send(d, "setObject:forKey:", v, k); }
+void* ilayer_CFArrayGetValueAtIndex(void* a, long i) { return a ? send<void*>(a, "objectAtIndex:", static_cast<unsigned long>(i)) : nullptr; }
+long ilayer_CFArrayGetCount(void* a) { return a ? send<long>(a, "count") : 0; }
+}  // extern "C"
+
+// Constants of well-known frameworks (NSString*): every name maps to a distinct string.
+std::map<std::string, void**>& constSlots() {
+    static std::map<std::string, void**> m;
+    return m;
+}
+bool endsWith(const std::string& s, const char* suf) {
+    const size_t n = std::strlen(suf);
+    return s.size() > n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+}  // namespace
+
+void initFoundationMore() {
+    Class nso = lookUpClass("NSObject");
+    gNote = defineNativeClass("NSNotification", nso, sizeof(Note));
+    addNativeClassMethod(gNote, "notificationWithName:object:", P(+[](void* c, SEL s, void* n, void* o) { return note_make(c, s, n, o, nullptr); }));
+    addNativeClassMethod(gNote, "notificationWithName:object:userInfo:", P(note_make));
+    addNativeMethod(gNote, "name", P(note_name));
+    addNativeMethod(gNote, "object", P(note_object));
+    addNativeMethod(gNote, "userInfo", P(note_info));
+    addNativeMethod(gNote, "dealloc", P(note_dealloc));
+    gToken = defineNativeClass("_NSNotificationToken", nso, sizeof(Token));
+    gCenter = defineNativeClass("NSNotificationCenter", nso, sizeof(Center));
+    addNativeClassMethod(gCenter, "defaultCenter", P(nc_default));
+    addNativeMethod(gCenter, "addObserver:selector:name:object:", P(nc_add));
+    addNativeMethod(gCenter, "addObserverForName:object:queue:usingBlock:", P(nc_addBlock));
+    addNativeMethod(gCenter, "removeObserver:", P(nc_removeAll));
+    addNativeMethod(gCenter, "removeObserver:name:object:", P(nc_remove));
+    addNativeMethod(gCenter, "postNotification:", P(nc_post));
+    addNativeMethod(gCenter, "postNotificationName:object:", P(nc_postName));
+    addNativeMethod(gCenter, "postNotificationName:object:userInfo:", P(nc_postNameInfo));
+
+    gSet = defineNativeClass("NSSet", nso, sizeof(Set));
+    addNativeClassMethod(gSet, "set", P(set_new));
+    addNativeClassMethod(gSet, "setWithArray:", P(set_withArray));
+    addNativeClassMethod(gSet, "setWithObject:", P(set_withObject));
+    addNativeMethod(gSet, "init", P(set_init));
+    addNativeMethod(gSet, "count", P(set_count));
+    addNativeMethod(gSet, "containsObject:", P(set_contains));
+    addNativeMethod(gSet, "allObjects", P(set_all));
+    addNativeMethod(gSet, "anyObject", P(set_any));
+    addNativeMethod(gSet, "countByEnumeratingWithState:objects:count:", P(set_enum));
+    addNativeMethod(gSet, "dealloc", P(set_dealloc));
+    Class ms = defineNativeClass("NSMutableSet", gSet, sizeof(Set));
+    addNativeClassMethod(ms, "set", P(set_new));
+    addNativeClassMethod(ms, "setWithCapacity:", P(+[](void* c, SEL, unsigned long) { return set_new(c, nullptr); }));
+    addNativeMethod(ms, "addObject:", P(set_add));
+    addNativeMethod(ms, "removeObject:", P(set_remove));
+    addNativeMethod(ms, "removeAllObjects", P(set_removeAll));
+
+    for (const char* n : {"NSLock", "NSRecursiveLock"}) {
+        Class l = defineNativeClass(n, nso, sizeof(Lock));
+        addNativeMethod(l, "lock", P(lock_noop));
+        addNativeMethod(l, "unlock", P(lock_noop));
+        addNativeMethod(l, "tryLock", P(lock_try));
+    }
+    gFm = defineNativeClass("NSFileManager", nso, sizeof(Lock));
+    addNativeClassMethod(gFm, "defaultManager", P(fm_default));
+    addNativeMethod(gFm, "fileExistsAtPath:", P(fm_no));
+    addNativeMethod(gFm, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", P(fm_createDir));
+    addNativeMethod(gFm, "removeItemAtPath:error:", P(fm_yes2));
+    addNativeMethod(gFm, "contentsOfDirectoryAtPath:error:", P(fm_emptyArray));
+    addNativeMethod(gFm, "URLsForDirectory:inDomains:", P(fm_urls));
+}
+
+void* foundationMoreResolve(const std::string& s) {
+    if (s == "_NSSearchPathForDirectoriesInDomains") return P(ilayer_NSSearchPath);
+    if (s == "_NSTemporaryDirectory") return P(ilayer_NSTemporaryDirectory);
+    if (s == "_CFRetain") return P(ilayer_CFRetain);
+    if (s == "_CFRelease") return P(ilayer_CFRelease);
+    if (s == "_CFDictionaryGetValue") return P(ilayer_CFDictionaryGetValue);
+    if (s == "_CFDictionarySetValue") return P(ilayer_CFDictionarySetValue);
+    if (s == "_CFArrayGetValueAtIndex") return P(ilayer_CFArrayGetValueAtIndex);
+    if (s == "_CFArrayGetCount") return P(ilayer_CFArrayGetCount);
+    // string constants: NSFontAttributeName, UIApplicationWillResignActiveNotification, ...
+    if (s.size() > 3 && s[0] == '_' && (std::isupper(static_cast<unsigned char>(s[1])) != 0) &&
+        (endsWith(s, "Notification") || endsWith(s, "Key") || endsWith(s, "AttributeName") || endsWith(s, "Option") ||
+         endsWith(s, "Options") || endsWith(s, "StoreType") || endsWith(s, "Category") || endsWith(s, "Mode") ||
+         endsWith(s, "Name") || endsWith(s, "Domain") || endsWith(s, "Style"))) {
+        auto& m = constSlots();
+        auto it = m.find(s);
+        if (it == m.end()) {
+            void** slot = new void*(retainObj(nsStringMake(s.substr(1))));
+            it = m.emplace(s, slot).first;
+        }
+        return it->second;
+    }
+    return nullptr;
+}
+
+}  // namespace ilayer::objc::detail
