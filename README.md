@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.9.1 — storyboards: the first screen of an IPA is built from its compiled storyboard**
+**Version 0.9.2 — storyboards: class swappers, separate view nibs, segues**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

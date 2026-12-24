@@ -563,6 +563,72 @@ void testStoryboard() {
     ui::hostReset();
 }
 
+// The layout real ibtool output uses: strings are NSString objects, controllers are UIClassSwapper objects
+// whose view lives in a separate nib, and segues are templates.
+void testStoryboardSwapper() {
+    using namespace uitest;
+    using W = NibWriter;
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    auto nsstr = [](W& w, const char* t) { w.object("NSString", {W::data("NS.bytes", std::string(t) + '\0')}); };
+    auto viewNib = [&](const char* text) {
+        W w;
+        w.object("NSObject", {W::ref("UINibTopLevelObjectsKey", 1)});
+        w.object("NSArray", {W::ref("UINibEncoderEmptyKey", 2), W::ref("UINibEncoderEmptyKey", 3)});
+        w.object("UIProxyObject", {});
+        w.object("UIView", {W::data("UIBounds", W::rectData(0, 0, 390, 844)), W::data("UICenter", W::pointData(195, 422)), W::ref("UISubviews", 4)});
+        w.object("NSArray", {W::ref("UINibEncoderEmptyKey", 5)});
+        w.object("UILabel", {W::data("UIBounds", W::rectData(0, 0, 200, 30)), W::data("UICenter", W::pointData(120, 100)), W::ref("UIText", 6)});
+        nsstr(w, text);
+        return w.finish();
+    };
+    auto vcNib = [&](const char* viewName, bool segue) {
+        W w;
+        w.object("NSObject", {});
+        nsstr(w, "UIViewController");  // 1
+        nsstr(w, viewName);            // 2
+        std::vector<W::V> sw = {W::ref("UIClassName", 1), W::ref("UIOriginalClassName", 1), W::ref("UINibName", 2)};
+        if (segue) sw.push_back(W::ref("UIStoryboardSegueTemplates", 7));
+        w.object("UIClassSwapper", sw);  // 3
+        nsstr(w, "go");                  // 4
+        nsstr(w, "vcB");                 // 5
+        w.object("UIStoryboardSegueTemplate", {W::ref("UIIdentifier", 4), W::ref("UIDestinationViewControllerIdentifier", 5)});  // 6
+        w.object("NSArray", {W::ref("UINibEncoderEmptyKey", 6)});  // 7
+        return w.finish();
+    };
+    const std::string info =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>UIStoryboardDesignatedEntryPointIdentifier</key><string>vcA</string>"
+        "<key>UIViewControllerIdentifiersToNibNames</key><dict><key>vcA</key><string>vcA</string><key>vcB</key><string>vcB</string></dict></dict></plist>";
+    std::map<std::string, std::vector<uint8_t>> files;
+    files["Swap.storyboardc/Info.plist"] = std::vector<uint8_t>(info.begin(), info.end());
+    files["Swap.storyboardc/vcA.nib"] = vcNib("vcA-view", true);
+    files["Swap.storyboardc/vcB.nib"] = vcNib("vcB-view", false);
+    files["Swap.storyboardc/vcA-view.nib"] = viewNib("ViaSwapper");
+    files["Swap.storyboardc/vcB-view.nib"] = viewNib("SecondScreen");
+    nib::setBundle(files);
+    void* sb = csend("UIStoryboard", "storyboardWithName:bundle:", str("Swap"), nullptr);
+    void* vc = tsend(sb, "instantiateInitialViewController");
+    CHECK(vc != nullptr);
+    if (vc) {
+        void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+        tsend(window, "setRootViewController:", vc);
+        tsend(window, "makeKeyAndVisible");
+        ui::renderNow();
+        std::vector<uint8_t> f;
+        uint64_t sq = 0;
+        ui::copyFrame(0, &f, &sq);
+        CHECK(frameHas(f, "ViaSwapper"));
+        tsend(vc, "performSegueWithIdentifier:sender:", str("go"), nullptr);
+        ui::renderNow();
+        ui::copyFrame(0, &f, &sq);
+        CHECK(frameHas(f, "SecondScreen"));
+        if (!frameHas(f, "SecondScreen")) std::fprintf(stderr, "%s\n", nib::takeLog().c_str());
+    }
+    nib::clearBundle();
+    nib::takeLog();
+    ui::hostReset();
+}
+
 void testFoundationExtra() {
     using namespace uitest;
     namespace d = objc::detail;
@@ -598,6 +664,7 @@ int main() {
     testFoundationExtra();
     testUIKitMore();
     testStoryboard();
+    testStoryboardSwapper();
     testObjcRegistration();
     testSelfTest();
     testErrors();

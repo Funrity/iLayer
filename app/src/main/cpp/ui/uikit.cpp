@@ -692,7 +692,11 @@ long dev_idiom(void*, SEL) { return 0; }
 
 // ------------------------------------------------------- storyboards / nibs --
 
-std::map<void*, void*> gPendingViews;  // view controller -> view built from a nib (used by loadView)
+std::map<void*, void*> gPendingViews;
+struct SegueInfo { std::string dest; };
+std::map<void*, std::map<std::string, SegueInfo>> gSegues;  // view controller -> segues by identifier
+std::map<void*, std::string> gVcStoryboard;                  // view controller -> storyboard name
+std::map<void*, std::string> gVcNibNames;  // view controller -> name of the nib holding its view  // view controller -> view built from a nib (used by loadView)
 
 struct NibBuild {
     nib::Archive ar;
@@ -771,11 +775,24 @@ void* nibColorRef(const NibBuild& b, const nib::Value* v) {
     return nibColor(b.ar.objects[v->ref]);
 }
 
-void* nibString(const nib::Value* v) {
-    if (!v || v->type != 8) return nullptr;
-    std::string s = v->data;
+std::string nibStr(const NibBuild& b, const nib::Value* v) {
+    if (!v) return {};
+    std::string s;
+    if (v->type == 8) {
+        s = v->data;
+    } else if (v->type == 10 && v->ref < b.ar.objects.size()) {
+        const nib::Object& o = b.ar.objects[v->ref];
+        if (const auto* x = o.find("NS.bytes")) s = x->data;
+        else if (const auto* y = o.find("NS.string")) s = y->data;
+    }
     while (!s.empty() && s.back() == 0) s.pop_back();
-    return nsStringMake(s);
+    return s;
+}
+
+void* nibString(const NibBuild& b, const nib::Value* v) {
+    if (!v || (v->type != 8 && v->type != 10)) return nullptr;
+    const std::string s = nibStr(b, v);
+    return s.empty() ? nullptr : nsStringMake(s);
 }
 
 void nibApplyView(NibBuild& b, void* obj, const nib::Object& o) {
@@ -799,7 +816,7 @@ void nibApplyView(NibBuild& b, void* obj, const nib::Object& o) {
     if (const auto* v = o.find("UITag")) send(obj, "setTag:", static_cast<int64_t>(v->i));
     if (const auto* v = o.find("UIClipsToBounds")) send(obj, "setClipsToBounds:", static_cast<uint32_t>(v->i != 0));
     if (isKindOf(obj, gLabel)) {
-        if (void* t = nibString(o.find("UIText"))) send(obj, "setText:", t);
+        if (void* t = nibString(b, o.find("UIText"))) send(obj, "setText:", t);
         if (void* c = nibColorRef(b, o.find("UITextColor"))) send(obj, "setTextColor:", c);
         if (const auto* fv = o.find("UIFont"))
             if (fv->type == 10 && fv->ref < b.ar.objects.size())
@@ -809,7 +826,7 @@ void nibApplyView(NibBuild& b, void* obj, const nib::Object& o) {
     }
     if (isKindOf(obj, gButton)) {
         if (const auto* t = nibFindDeep(b, o, "UITitle"))
-            if (void* s = nibString(t)) send(obj, "setTitle:forState:", s, static_cast<uint64_t>(0));
+            if (void* s = nibString(b, t)) send(obj, "setTitle:forState:", s, static_cast<uint64_t>(0));
         if (const auto* sc = nibFindDeep(b, o, "UITitleColor"))
             if (void* c = nibColorRef(b, sc)) send(obj, "setTitleColor:forState:", c, static_cast<uint64_t>(0));
     }
@@ -827,8 +844,13 @@ void* nibBuild(NibBuild& b, uint32_t idx) {
     if (b.done[idx]) return b.inst[idx];
     b.done[idx] = 1;
     const nib::Object& o = b.ar.objects[idx];
-    const std::string& cn = o.cls;
+    std::string cn = o.cls;
     if (cn == "UIColor") return b.inst[idx] = nibColor(o);
+    if (cn == "UIClassSwapper") {  // a view or controller of a custom class: the real class is named inside
+        std::string real = nibStr(b, o.find("UIClassName"));
+        if (real.empty() || !lookUpClass(real)) real = nibStr(b, o.find("UIOriginalClassName"));
+        cn = real;
+    }
     if (nibSkipClass(cn)) return nullptr;
     Class cls = lookUpClass(cn);
     if (!cls) {
@@ -852,18 +874,13 @@ void* nibBuild(NibBuild& b, uint32_t idx) {
             if (v->type == 10)
                 if (void* view = nibBuild(b, v->ref))
                     if (isKindOf(view, gView)) gPendingViews[obj] = retainObj(view);
+        const std::string nn = nibStr(b, o.find("UINibName"));
+        if (!nn.empty()) gVcNibNames[obj] = nn;
         if (const auto* t = nibFindDeep(b, o, "UITitle"))
-            if (void* s = nibString(t)) send(obj, "setTitle:", s);
+            if (void* s = nibString(b, t)) send(obj, "setTitle:", s);
     }
     b.depth--;
     return obj;
-}
-
-std::string nibText(const nib::Value* v) {
-    if (!v || v->type != 8) return {};
-    std::string s = v->data;
-    while (!s.empty() && s.back() == 0) s.pop_back();
-    return s;
 }
 
 void nibSetProperty(void* obj, const std::string& prop, void* value) {
@@ -890,12 +907,15 @@ void nibConnect(NibBuild& b, void* owner) {
         const auto* dst = co.find("UIDestination");
         if (!src || !dst || src->type != 10 || dst->type != 10) continue;
         auto resolve = [&](uint32_t i) -> void* {
-            if (i < b.ar.objects.size() && b.ar.objects[i].cls == "UIProxyObject") return owner;
+            if (i < b.ar.objects.size() && b.ar.objects[i].cls == "UIProxyObject") {
+                const std::string id = nibStr(b, b.ar.objects[i].find("UIProxiedObjectIdentifier"));
+                return id == "IBFilesOwner" ? owner : nullptr;  // other proxies stand for objects of other nibs
+            }
             return nibBuild(b, i);
         };
         void* s = resolve(src->ref);
         void* d = resolve(dst->ref);
-        const std::string label = nibText(co.find("UILabel"));
+        const std::string label = nibStr(b, co.find("UILabel"));
         if (co.cls == "UIRuntimeOutletConnection") {
             if (s && d) {
                 nibSetProperty(s, label, d);
@@ -950,45 +970,78 @@ void* nibLoadControllerNib(const std::string& sb, const std::string& nibName, co
     b.inst.assign(b.ar.objects.size(), nullptr);
     b.done.assign(b.ar.objects.size(), 0);
     void* vc = nullptr;
+    uint32_t vcIndex = 0;
     for (uint32_t i = 0; i < b.ar.objects.size() && !vc; ++i) {
-        const std::string& cn = b.ar.objects[i].cls;
+        const nib::Object& ob = b.ar.objects[i];
+        std::string cn = ob.cls;
+        if (cn == "UIClassSwapper") {
+            cn = nibStr(b, ob.find("UIClassName"));
+            if (cn.empty() || !lookUpClass(cn)) cn = nibStr(b, ob.find("UIOriginalClassName"));
+        }
         if (nibSkipClass(cn)) continue;
         Class c = lookUpClass(cn);
-        // is it a view controller class? walk the superclass chain
         bool isVc = false;
         for (Class k = c; k; k = k->superclass)
             if (k == gVC) isVc = true;
-        if (isVc) vc = nibBuild(b, i);
+        if (isVc) {
+            vc = nibBuild(b, i);
+            vcIndex = i;
+        }
+    }
+    if (vc) {
+        gVcStoryboard[vc] = sb.size() > 12 ? sb.substr(0, sb.size() - 12) : sb;
+        for (uint32_t t : nibList(b, b.ar.objects[vcIndex].find("UIStoryboardSegueTemplates"))) {
+            const nib::Object& to = b.ar.objects[t];
+            const std::string sid = nibStr(b, to.find("UIIdentifier"));
+            const std::string dest = nibStr(b, to.find("UIDestinationViewControllerIdentifier"));
+            if (!dest.empty()) gSegues[vc][sid] = SegueInfo{dest};
+        }
+        if (auto it = gSegues.find(vc); it != gSegues.end()) {
+            std::string l = "  segues:";
+            for (const auto& kv : it->second) l += " '" + kv.first + "'->" + kv.second.dest;
+            nib::log(l);
+        }
     }
     if (!vc) {
         nib::log("  no view controller found in " + nibName);
         return nullptr;
     }
-    if (!gPendingViews.count(vc)) {  // the view may live in a separate file: <nib>-view-<id>.nib
-        for (const auto& path : nib::bundleList(sb + "/" + nibName + "-view-")) {
+    nib::log("  controller: " + classNameOf(*static_cast<Class*>(vc)));
+    if (!gPendingViews.count(vc)) {  // the view lives in its own nib file
+        std::vector<std::string> candidates;
+        if (auto it = gVcNibNames.find(vc); it != gVcNibNames.end()) {
+            candidates.push_back(sb + "/" + it->second + ".nib");
+            candidates.push_back(sb + "/" + it->second);
+        }
+        for (const auto& path : nib::bundleList(sb + "/" + nibName + "-view-")) candidates.push_back(path);
+        for (const auto& path : candidates) {
             NibBuild vb;
             if (!nibLoadArchive(path, vb.ar)) continue;
             nibDump(vb.ar, path.substr(sb.size() + 1));
             vb.inst.assign(vb.ar.objects.size(), nullptr);
             vb.done.assign(vb.ar.objects.size(), 0);
-            for (uint32_t i = 0; i < vb.ar.objects.size(); ++i) {
-                if (nibSkipClass(vb.ar.objects[i].cls) || !lookUpClass(vb.ar.objects[i].cls)) continue;
+            std::vector<uint32_t> order = nibList(vb, vb.ar.objects.empty() ? nullptr : vb.ar.objects[0].find("UINibTopLevelObjectsKey"));
+            for (uint32_t i = 0; i < vb.ar.objects.size(); ++i) order.push_back(i);
+            for (uint32_t i : order) {
+                if (i >= vb.ar.objects.size() || nibSkipClass(vb.ar.objects[i].cls == "UIClassSwapper" ? "x" : vb.ar.objects[i].cls)) continue;
                 void* v = nibBuild(vb, i);
                 if (v && isKindOf(v, gView)) {
                     gPendingViews[vc] = retainObj(v);
                     nibConnect(vb, vc);
                     nib::log("  view from " + path.substr(sb.size() + 1) + ": " + std::to_string(vb.views) + " views");
+                    for (const auto& kv : vb.unknown) nib::log("  unknown class in nib: " + kv.first);
                     break;
                 }
             }
             if (gPendingViews.count(vc)) break;
         }
+        if (!gPendingViews.count(vc)) nib::log("  no view found for the controller");
     }
     nibConnect(b, vc);
     if (map && depth < 6 && isKindOf(vc, gNavVC)) {  // navigation controllers name their root by identifier
         for (const auto& ob : b.ar.objects)
             for (const auto& v : ob.values) {
-                const std::string s = nibText(&v);
+                const std::string s = nibStr(b, &v);
                 if (s.empty() || s == ident || !map->get(s)) continue;
                 if (void* child = nibLoadController(sb, s, map, depth + 1)) {
                     send(vc, "setViewControllers:animated:", nsArrayMake({child}), 0u);
@@ -1774,6 +1827,43 @@ void alert_dealloc(void* s, SEL) {
 }
 }  // extern "C"
 
+struct SegueObj { Class isa; void* ident; void* src; void* dst; };
+Class gSegueCls;
+void* seg_ident(void* s, SEL) { return static_cast<SegueObj*>(s)->ident; }
+void* seg_src(void* s, SEL) { return static_cast<SegueObj*>(s)->src; }
+void* seg_dst(void* s, SEL) { return static_cast<SegueObj*>(s)->dst; }
+void seg_dealloc(void* s, SEL) {
+    SegueObj* g = static_cast<SegueObj*>(s);
+    for (void* o : {g->ident, g->src, g->dst})
+        if (o) releaseObj(o);
+    g->ident = g->src = g->dst = nullptr;
+    nsobjectDealloc(s);
+}
+void vc_performSegue(void* s, SEL, void* ident, void* sender) {
+    const std::string id = ident ? nsStringValue(ident) : std::string();
+    auto vit = gSegues.find(s);
+    if (vit == gSegues.end() || !vit->second.count(id)) {
+        nib::log("segue '" + id + "' is not known for " + classNameOf(*static_cast<Class*>(s)));
+        return;
+    }
+    const std::string sbName = gVcStoryboard.count(s) ? gVcStoryboard[s] : std::string();
+    void* dest = nibStoryboardController(sbName, vit->second[id].dest);
+    if (!dest) {
+        nib::log("segue '" + id + "': could not build the destination " + vit->second[id].dest);
+        return;
+    }
+    SegueObj* g = static_cast<SegueObj*>(allocInstance(gSegueCls));
+    g->ident = ident ? retainObj(ident) : nullptr;
+    g->src = retainObj(s);
+    g->dst = retainObj(dest);
+    autoreleaseObj(g);
+    if (responds(s, "prepareForSegue:sender:")) send(s, "prepareForSegue:sender:", g, sender);
+    void* nav = send<void*>(s, "navigationController");
+    if (nav) send(nav, "pushViewController:animated:", dest, 1u);
+    else send(s, "presentViewController:animated:completion:", dest, 1u, nullptr);
+}
+void* vc_shouldPerform(void*, SEL, void*, void*) { return reinterpret_cast<void*>(1); }
+
 struct Storyboard { Class isa; void* name; };
 void* sb_withName(void* cls, SEL, void* name, void*) {
     Storyboard* sb = static_cast<Storyboard*>(allocInstance(static_cast<Class>(cls)));
@@ -1852,6 +1942,11 @@ void definePlaceholderViews() {
         defineNativeClass(n, gVC, sizeof(VC));
 
     {
+        gSegueCls = defineNativeClass("UIStoryboardSegue", lookUpClass("NSObject"), sizeof(SegueObj));
+        addNativeMethod(gSegueCls, "identifier", P(seg_ident));
+        addNativeMethod(gSegueCls, "sourceViewController", P(seg_src));
+        addNativeMethod(gSegueCls, "destinationViewController", P(seg_dst));
+        addNativeMethod(gSegueCls, "dealloc", P(seg_dealloc));
         Class sbc = defineNativeClass("UIStoryboard", lookUpClass("NSObject"), sizeof(Storyboard));
         addNativeClassMethod(sbc, "storyboardWithName:bundle:", P(sb_withName));
         addNativeMethod(sbc, "instantiateInitialViewController", P(sb_initial));
@@ -2048,6 +2143,9 @@ void defineAll() {
     addNativeMethod(vc, "title", P(vc_title));
     addNativeMethod(vc, "setTitle:", P(vc_setTitle));
     addNativeMethod(vc, "viewDidLoad", P(view_noop));
+    addNativeMethod(vc, "performSegueWithIdentifier:sender:", P(vc_performSegue));
+    addNativeMethod(vc, "shouldPerformSegueWithIdentifier:sender:", P(vc_shouldPerform));
+    addNativeMethod(vc, "prepareForSegue:sender:", P(view_noop));
     addNativeMethod(vc, "viewWillAppear:", P(vc_noopBool));
     addNativeMethod(vc, "viewDidAppear:", P(vc_noopBool));
     addNativeMethod(vc, "viewWillDisappear:", P(vc_noopBool));
@@ -2161,6 +2259,9 @@ void hostReset() {
     // Views of an unloaded program are leaked on purpose: releasing them could call its code.
     objc::detail::gWindows.clear();
     objc::detail::gPendingViews.clear();
+    objc::detail::gVcNibNames.clear();
+    objc::detail::gSegues.clear();
+    objc::detail::gVcStoryboard.clear();
     objc::detail::gAppObj = nullptr;
     objc::detail::gTouchView = nullptr;
     auto& h = H();
