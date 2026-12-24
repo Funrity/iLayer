@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.9.3 — custom segues, awakeFromNib, weak references**
+**Version 0.9.4 — nib objects are created with initWithCoder:, custom loadView works**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

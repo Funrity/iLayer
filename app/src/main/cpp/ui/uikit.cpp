@@ -859,7 +859,14 @@ void* nibBuild(NibBuild& b, uint32_t idx) {
         return nullptr;
     }
     b.depth++;
-    void* obj = send<void*>(send<void*>(cls, "alloc"), "init");
+    // Nibs build objects with initWithCoder: (never init); native classes just get their defaults.
+    void* obj = send<void*>(cls, "alloc");
+    if (isKindOf(obj, gView)) applyDefaults(V(obj));
+    if (lookupMethod(cls, S("initWithCoder:"))) {
+        if (void* r = send<void*>(obj, "initWithCoder:", static_cast<void*>(nullptr))) obj = r;
+    } else if (!isKindOf(obj, gView) && !isKindOf(obj, gVC)) {
+        obj = send<void*>(obj, "init");
+    }
     autoreleaseObj(obj);
     b.inst[idx] = obj;
     if (isKindOf(obj, gView)) {
@@ -917,6 +924,8 @@ void nibConnect(NibBuild& b, void* owner) {
         void* d = resolve(dst->ref);
         const std::string label = nibStr(b, co.find("UILabel"));
         if (co.cls == "UIRuntimeOutletConnection") {
+            // The controller's own view is delivered by loadView (gPendingViews), so a custom loadView can replace it.
+            if (label == "view" && s == owner && owner && isKindOf(owner, gVC)) continue;
             if (s && d) {
                 nibSetProperty(s, label, d);
                 ++outlets;
@@ -1115,6 +1124,7 @@ std::string mainStoryboardName() {
 
 extern "C" {
 void* vc_init(void* s, SEL) { return s; }
+void* nso_initCoder(void* s, SEL, void*) { return s; }
 void* vc_initNib(void* s, SEL, void*, void*) { return s; }
 void vc_loadView(void* s, SEL) {
     if (auto it = gPendingViews.find(s); it != gPendingViews.end()) {
@@ -1943,6 +1953,7 @@ void definePlaceholderViews() {
     addNativeMethod(gVC, "presentingViewController", P(vc_presenting));
     addNativeMethod(gVC, "presentViewController:animated:completion:", P(vc_present));
     addNativeMethod(gVC, "dismissViewControllerAnimated:completion:", P(vc_dismiss));
+    addNativeMethod(gVC, "initWithCoder:", P(nso_initCoder));
     addNativeMethod(gVC, "addChildViewController:", P(vc_addChild));
     addNativeMethod(gVC, "didMoveToParentViewController:", P(vc_addChild));
     addNativeMethod(gVC, "willMoveToParentViewController:", P(vc_addChild));
@@ -2039,6 +2050,7 @@ void defineAll() {
     Class v = gView;
     addNativeMethod(v, "init", P(view_init));
     addNativeMethod(v, "initWithFrame:", P(view_initWithFrame));
+    addNativeMethod(v, "initWithCoder:", P(nso_initCoder));
     addNativeMethod(v, "dealloc", P(view_dealloc));
     addNativeMethod(v, "frame", P(view_frame));
     addNativeMethod(v, "setFrame:", P(view_setFrame));
