@@ -150,6 +150,7 @@ std::vector<View*> gWindows;  // visible windows, back to front (retained)
 App* gAppObj = nullptr;
 void* gTouchView = nullptr;
 void* gEventObj = nullptr;
+void* gCurTouches = nullptr;  // the touches of the event being delivered (UIEvent allTouches)
 
 // -------------------------------------------------------------------- UIColor --
 
@@ -945,7 +946,7 @@ void nibConnect(NibBuild& b, void* owner) {
 
 void nibDump(const nib::Archive& ar, const std::string& name) {
     nib::log("  [" + name + "] " + std::to_string(ar.objects.size()) + " objects");
-    for (size_t i = 0; i < ar.objects.size() && i < 40; ++i) {
+    for (size_t i = 0; i < ar.objects.size() && i < 90; ++i) {
         std::string l = "    #" + std::to_string(i) + " " + ar.objects[i].cls + ":";
         for (const auto& v : ar.objects[i].values) {
             l += " " + v.key;
@@ -1050,6 +1051,17 @@ void* nibLoadControllerNib(const std::string& sb, const std::string& nibName, co
     }
     nibConnect(b, vc);
     if (map && depth < 6 && isKindOf(vc, gNavVC)) {  // navigation controllers name their root by identifier
+        for (const char* key : {"UIViewControllers", "UIChildViewControllers"})
+            for (uint32_t el : nibList(b, b.ar.objects[vcIndex].find(key))) {
+                if (el >= b.ar.objects.size() || b.ar.objects[el].cls != "UIProxyObject") continue;
+                const std::string s = nibStr(b, b.ar.objects[el].find("UIProxiedObjectIdentifier"));
+                if (s.empty() || s == ident || !map->get(s)) continue;
+                if (void* child = nibLoadController(sb, s, map, depth + 1)) {
+                    send(vc, "setViewControllers:animated:", nsArrayMake({child}), 0u);
+                    nib::log("  navigation root (from the controller list): " + s);
+                    return vc;
+                }
+            }
         for (const auto& ob : b.ar.objects)
             for (const auto& v : ob.values) {
                 const std::string s = nibStr(b, &v);
@@ -1321,6 +1333,8 @@ void fireTaps(View* hit) {
     }
 }
 
+void* ev_allTouches(void*, SEL) { return gCurTouches; }
+
 void handleTouch(int phase, double x, double y) {
     if (!gEventObj) gEventObj = allocInstance(gEvent);
     if (phase == ui::kTouchBegan) {
@@ -1343,6 +1357,7 @@ void handleTouch(int phase, double x, double y) {
         t->x = x; t->y = y; t->view = V(gTouchView); t->phase = ph;
         void* set = nsArrayMake({t});
         releaseObj(t);
+        gCurTouches = set;
         send(gTouchView, sel, set, gEventObj);
     };
     if (phase == ui::kTouchMoved && gTouchScroll && !gDragging && gMoved) {
@@ -2020,6 +2035,7 @@ void defineAll() {
     gDevice = defineNativeClass("UIDevice", nso, sizeof(void*));
     gTouch = defineNativeClass("UITouch", nso, sizeof(Touch));
     gEvent = defineNativeClass("UIEvent", nso, sizeof(void*));
+    addNativeMethod(gEvent, "allTouches", P(ev_allTouches));
     gLayer = defineNativeClass("CALayer", nso, sizeof(Layer));
     gTimer = defineNativeClass("NSTimer", nso, sizeof(Timer));
 

@@ -1,5 +1,6 @@
 #include "libsystem_shim.h"
 
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -73,13 +74,49 @@ const std::map<std::string, void*>& table() {
     return t;
 }
 
+
+// Functions whose signature and behaviour are the same in bionic and on Darwin arm64 (no variadics, no
+// platform-specific structs or flag values): the guest calls the host's own implementation.
+const char* const kPassthrough[] = {
+    "memcmp", "memchr", "strncpy", "strcpy", "strcat", "strncat", "strchr", "strrchr", "strstr", "strdup", "strnlen", "strcasecmp",
+    "strncasecmp", "strspn", "strcspn", "strpbrk", "strtol", "strtoul", "strtoll", "strtoull", "strtod", "strtof", "atoi", "atol",
+    "atoll", "atof", "abs", "labs", "llabs", "qsort", "bsearch", "tolower", "toupper", "isalpha", "isdigit", "isalnum", "isspace",
+    "isupper", "islower", "isxdigit", "isprint", "ispunct", "usleep", "sleep", "nanosleep", "arc4random", "arc4random_buf",
+    "arc4random_uniform", "rand", "srand", "random", "srandom", "time", "sqrt", "sqrtf", "pow", "powf", "floor", "floorf", "ceil",
+    "ceilf", "fabs", "fabsf", "fmod", "fmodf", "round", "roundf", "sin", "sinf", "cos", "cosf", "tan", "atan", "atan2", "atan2f",
+    "exp", "log", "log10", "log2", "htons", "htonl", "ntohs", "ntohl", "getenv", "setenv", "unsetenv", "getpagesize",
+};
+
+extern "C" {
+void* shim_memcpy_chk(void* d, const void* s, unsigned long n, unsigned long) { return std::memcpy(d, s, n); }
+void* shim_memmove_chk(void* d, const void* s, unsigned long n, unsigned long) { return std::memmove(d, s, n); }
+void* shim_memset_chk(void* d, int c, unsigned long n, unsigned long) { return std::memset(d, c, n); }
+char* shim_strcpy_chk(char* d, const char* s, unsigned long) { return std::strcpy(d, s); }
+char* shim_strcat_chk(char* d, const char* s, unsigned long) { return std::strcat(d, s); }
+char* shim_strncpy_chk(char* d, const char* s, unsigned long n, unsigned long) { return std::strncpy(d, s, n); }
+char* shim_strncat_chk(char* d, const char* s, unsigned long n, unsigned long) { return std::strncat(d, s, n); }
+int shim_tolower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+int shim_toupper(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
+}
 }  // namespace
 
 void* LibSystemShim::resolve(const std::string& library, const std::string& symbol) {
     // Only the libSystem family (or a flat lookup) is shimmed.
     if (!library.empty() && library.rfind("/usr/lib/libSystem", 0) != 0 && library.rfind("/usr/lib/system/", 0) != 0) return nullptr;
     const auto it = table().find(symbol);
-    return it == table().end() ? nullptr : it->second;
+    if (it != table().end()) return it->second;
+    static const std::map<std::string, void*> chk = {
+        {"___memcpy_chk", reinterpret_cast<void*>(&shim_memcpy_chk)},   {"___memmove_chk", reinterpret_cast<void*>(&shim_memmove_chk)},
+        {"___memset_chk", reinterpret_cast<void*>(&shim_memset_chk)},   {"___strcpy_chk", reinterpret_cast<void*>(&shim_strcpy_chk)},
+        {"___strcat_chk", reinterpret_cast<void*>(&shim_strcat_chk)},   {"___strncpy_chk", reinterpret_cast<void*>(&shim_strncpy_chk)},
+        {"___strncat_chk", reinterpret_cast<void*>(&shim_strncat_chk)}, {"___tolower", reinterpret_cast<void*>(&shim_tolower)},
+        {"___toupper", reinterpret_cast<void*>(&shim_toupper)},
+    };
+    if (auto c = chk.find(symbol); c != chk.end()) return c->second;
+    if (symbol.size() > 1 && symbol[0] == '_')
+        for (const char* name : kPassthrough)
+            if (symbol.compare(1, std::string::npos, name) == 0) return dlsym(RTLD_DEFAULT, name);
+    return nullptr;
 }
 
 std::vector<std::string> LibSystemShim::providedSymbols() {
