@@ -767,12 +767,29 @@ bool registerImage(loader::LoadedImage& image, ImageSummary* summary, std::strin
 
 // ----------------------------------------------------------------- libobjc --
 
+
+// Weak references are not zeroing here: they keep the pointer (objects of a short run are rarely freed under them).
+extern "C" void* ilayer_objc_initWeak(void** loc, void* o) { *loc = o; return o; }
+extern "C" void* ilayer_objc_storeWeak(void** loc, void* o) { *loc = o; return o; }
+extern "C" void* ilayer_objc_loadWeakRetained(void** loc) { return *loc ? retainObject(*loc) : nullptr; }
+extern "C" void* ilayer_objc_loadWeak(void** loc) { return *loc ? autoreleaseObject(retainObject(*loc)) : nullptr; }
+extern "C" void ilayer_objc_destroyWeak(void** loc) { *loc = nullptr; }
+extern "C" void ilayer_objc_copyWeak(void** dst, void** src) { *dst = *src; }
+extern "C" void ilayer_objc_moveWeak(void** dst, void** src) { *dst = *src; *src = nullptr; }
+
 namespace {
 
 #define ILAYER_OBJC_EXPORTS(X)                                                                             \
     X("_objc_msgSend", ilayer_objc_msgSend)                                                                 \
     X("_objc_msgSendSuper", ilayer_objc_msgSendSuper)                                                       \
     X("_objc_msgSendSuper2", ilayer_objc_msgSendSuper2)                                                     \
+    X("_objc_initWeak", ilayer_objc_initWeak)                                                               \
+    X("_objc_storeWeak", ilayer_objc_storeWeak)                                                             \
+    X("_objc_loadWeakRetained", ilayer_objc_loadWeakRetained)                                               \
+    X("_objc_loadWeak", ilayer_objc_loadWeak)                                                               \
+    X("_objc_destroyWeak", ilayer_objc_destroyWeak)                                                         \
+    X("_objc_copyWeak", ilayer_objc_copyWeak)                                                               \
+    X("_objc_moveWeak", ilayer_objc_moveWeak)                                                               \
     X("_objc_retain", ilayer_objc_retain)                                                                   \
     X("_objc_release", ilayer_objc_release)                                                                 \
     X("_objc_autorelease", ilayer_objc_autorelease)                                                         \

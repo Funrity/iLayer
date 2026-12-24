@@ -693,7 +693,7 @@ long dev_idiom(void*, SEL) { return 0; }
 // ------------------------------------------------------- storyboards / nibs --
 
 std::map<void*, void*> gPendingViews;
-struct SegueInfo { std::string dest; };
+struct SegueInfo { std::string dest, cls; };
 std::map<void*, std::map<std::string, SegueInfo>> gSegues;  // view controller -> segues by identifier
 std::map<void*, std::string> gVcStoryboard;                  // view controller -> storyboard name
 std::map<void*, std::string> gVcNibNames;  // view controller -> name of the nib holding its view  // view controller -> view built from a nib (used by loadView)
@@ -837,7 +837,7 @@ void nibApplyView(NibBuild& b, void* obj, const nib::Object& o) {
         }
 }
 
-bool nibSkipClass(const std::string& cn) { return cn == "UIProxyObject" || cn.empty() || cn.compare(0, 2, "NS") == 0; }
+bool nibSkipClass(const std::string& cn) { return cn == "UIProxyObject" || cn == "UIStoryboardSegueTemplate" || cn.empty() || cn.compare(0, 2, "NS") == 0; }
 
 void* nibBuild(NibBuild& b, uint32_t idx) {
     if (idx >= b.ar.objects.size() || b.depth > 40) return nullptr;
@@ -930,6 +930,8 @@ void nibConnect(NibBuild& b, void* owner) {
         }
     }
     nib::log("  connections: " + std::to_string(outlets) + " outlets, " + std::to_string(actions) + " actions");
+    for (void* o : b.inst)
+        if (o && responds(o, "awakeFromNib")) send(o, "awakeFromNib");
 }
 
 void nibDump(const nib::Archive& ar, const std::string& name) {
@@ -994,7 +996,7 @@ void* nibLoadControllerNib(const std::string& sb, const std::string& nibName, co
             const nib::Object& to = b.ar.objects[t];
             const std::string sid = nibStr(b, to.find("UIIdentifier"));
             const std::string dest = nibStr(b, to.find("UIDestinationViewControllerIdentifier"));
-            if (!dest.empty()) gSegues[vc][sid] = SegueInfo{dest};
+            if (!dest.empty()) gSegues[vc][sid] = SegueInfo{dest, nibStr(b, to.find("UISegueClassName"))};
         }
         if (auto it = gSegues.find(vc); it != gSegues.end()) {
             std::string l = "  segues:";
@@ -1828,7 +1830,7 @@ void alert_dealloc(void* s, SEL) {
 }  // extern "C"
 
 struct SegueObj { Class isa; void* ident; void* src; void* dst; };
-Class gSegueCls;
+Class gSegueCls, gStoryboardCls;
 void* seg_ident(void* s, SEL) { return static_cast<SegueObj*>(s)->ident; }
 void* seg_src(void* s, SEL) { return static_cast<SegueObj*>(s)->src; }
 void* seg_dst(void* s, SEL) { return static_cast<SegueObj*>(s)->dst; }
@@ -1839,6 +1841,20 @@ void seg_dealloc(void* s, SEL) {
     g->ident = g->src = g->dst = nullptr;
     nsobjectDealloc(s);
 }
+void* seg_init(void* s, SEL, void* ident, void* src, void* dst) {
+    SegueObj* g = static_cast<SegueObj*>(s);
+    g->ident = ident ? retainObj(ident) : nullptr;
+    g->src = src ? retainObj(src) : nullptr;
+    g->dst = dst ? retainObj(dst) : nullptr;
+    return s;
+}
+void seg_perform(void* s, SEL) {  // the default behaviour: push when there is a navigation controller, else present
+    SegueObj* g = static_cast<SegueObj*>(s);
+    if (!g->src || !g->dst) return;
+    void* nav = send<void*>(g->src, "navigationController");
+    if (nav) send(nav, "pushViewController:animated:", g->dst, 1u);
+    else send(g->src, "presentViewController:animated:completion:", g->dst, 1u, nullptr);
+}
 void vc_performSegue(void* s, SEL, void* ident, void* sender) {
     const std::string id = ident ? nsStringValue(ident) : std::string();
     auto vit = gSegues.find(s);
@@ -1846,21 +1862,22 @@ void vc_performSegue(void* s, SEL, void* ident, void* sender) {
         nib::log("segue '" + id + "' is not known for " + classNameOf(*static_cast<Class*>(s)));
         return;
     }
+    const SegueInfo info = vit->second[id];
     const std::string sbName = gVcStoryboard.count(s) ? gVcStoryboard[s] : std::string();
-    void* dest = nibStoryboardController(sbName, vit->second[id].dest);
+    void* dest = nibStoryboardController(sbName, info.dest);
     if (!dest) {
-        nib::log("segue '" + id + "': could not build the destination " + vit->second[id].dest);
+        nib::log("segue '" + id + "': could not build the destination " + info.dest);
         return;
     }
-    SegueObj* g = static_cast<SegueObj*>(allocInstance(gSegueCls));
-    g->ident = ident ? retainObj(ident) : nullptr;
-    g->src = retainObj(s);
-    g->dst = retainObj(dest);
-    autoreleaseObj(g);
-    if (responds(s, "prepareForSegue:sender:")) send(s, "prepareForSegue:sender:", g, sender);
-    void* nav = send<void*>(s, "navigationController");
-    if (nav) send(nav, "pushViewController:animated:", dest, 1u);
-    else send(s, "presentViewController:animated:completion:", dest, 1u, nullptr);
+    Class sc = info.cls.empty() ? nullptr : lookUpClass(info.cls);
+    bool isSegue = false;
+    for (Class k = sc; k; k = k->superclass)
+        if (k == gSegueCls) isSegue = true;
+    if (!isSegue) sc = gSegueCls;
+    void* seg = send<void*>(send<void*>(sc, "alloc"), "initWithIdentifier:source:destination:", ident, s, dest);
+    autoreleaseObj(seg);
+    if (responds(s, "prepareForSegue:sender:")) send(s, "prepareForSegue:sender:", seg, sender);
+    send(seg, "perform");
 }
 void* vc_shouldPerform(void*, SEL, void*, void*) { return reinterpret_cast<void*>(1); }
 
@@ -1879,6 +1896,11 @@ void* sb_byId(void* s, SEL, void* ident) {
     return sb->name && ident ? nibStoryboardController(nsStringValue(sb->name), nsStringValue(ident)) : nullptr;
 }
 
+void* vc_storyboard(void* s, SEL) {
+    auto it = gVcStoryboard.find(s);
+    if (it == gVcStoryboard.end()) return nullptr;
+    return sb_withName(gStoryboardCls, nullptr, nsStringMake(it->second), nullptr);
+}
 void definePlaceholderViews() {
     Class cView = gView;
     gScrollV = defineNativeClass("UIScrollView", cView, sizeof(Scroll));
@@ -1947,7 +1969,10 @@ void definePlaceholderViews() {
         addNativeMethod(gSegueCls, "sourceViewController", P(seg_src));
         addNativeMethod(gSegueCls, "destinationViewController", P(seg_dst));
         addNativeMethod(gSegueCls, "dealloc", P(seg_dealloc));
+        addNativeMethod(gSegueCls, "initWithIdentifier:source:destination:", P(seg_init));
+        addNativeMethod(gSegueCls, "perform", P(seg_perform));
         Class sbc = defineNativeClass("UIStoryboard", lookUpClass("NSObject"), sizeof(Storyboard));
+        gStoryboardCls = sbc;
         addNativeClassMethod(sbc, "storyboardWithName:bundle:", P(sb_withName));
         addNativeMethod(sbc, "instantiateInitialViewController", P(sb_initial));
         addNativeMethod(sbc, "instantiateViewControllerWithIdentifier:", P(sb_byId));
@@ -2144,6 +2169,7 @@ void defineAll() {
     addNativeMethod(vc, "setTitle:", P(vc_setTitle));
     addNativeMethod(vc, "viewDidLoad", P(view_noop));
     addNativeMethod(vc, "performSegueWithIdentifier:sender:", P(vc_performSegue));
+    addNativeMethod(vc, "storyboard", P(vc_storyboard));
     addNativeMethod(vc, "shouldPerformSegueWithIdentifier:sender:", P(vc_shouldPerform));
     addNativeMethod(vc, "prepareForSegue:sender:", P(view_noop));
     addNativeMethod(vc, "viewWillAppear:", P(vc_noopBool));
