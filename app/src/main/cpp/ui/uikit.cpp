@@ -1789,7 +1789,8 @@ void navPlaceItems(Nav* n, NavItem* ni) {
         } else if (it->title) {
             btn->hidden = 0;
             setObj(&btn->titles[0], it->title);
-            btn->frame = {side ? w - 88 : 4, 20, 84, 44};
+            const double tw = std::min(w * 0.4, 16.0 + 9.0 * static_cast<double>(nsStringValue(it->title).size()));
+            btn->frame = {side ? w - tw - 4 : 4, 20, tw, 44};
             btn->autoresize = side ? 1 : 4;
         }
     }
@@ -2199,6 +2200,10 @@ void definePlaceholderViews() {
     addNativeMethod(gNavVC, "dealloc", P(nav_dealloc));
     for (const char* n : {"UITabBarController", "UITableViewController", "UICollectionViewController", "UISplitViewController", "UIPageViewController"})
         defineNativeClass(n, gVC, sizeof(VC));
+    for (const char* cn : {"UICollectionViewController", "UITableViewController"}) {
+        addNativeMethod(lookUpClass(cn), "collectionView", P(vc_view));
+        addNativeMethod(lookUpClass(cn), "tableView", P(vc_view));
+    }
 
     {
         gSegueCls = defineNativeClass("UIStoryboardSegue", lookUpClass("NSObject"), sizeof(SegueObj));
