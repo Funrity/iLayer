@@ -165,6 +165,17 @@ int fm_createDir(void*, SEL, void*, uint32_t, void*, void*) { return 1; }
 void* fm_emptyArray(void*, SEL, void*, void*) { return nsArrayMake({}); }
 void* fm_urls(void*, SEL, long, unsigned long) { return nsArrayMake({}); }
 
+// CoreData: no real store. Objects exist so that the Xcode template code ("if (![coordinator add...]) abort()") passes.
+void* cd_self(void* self, SEL) { return self; }
+void* cd_newClass(void* cls, SEL) { return allocInstance(static_cast<Class>(cls)); }
+void* cd_emptyFetch(void*, SEL, void*, void*) { return nsArrayMake({}); }
+int cd_yes(void*, SEL, void*) { return 1; }
+int cd_no(void*, SEL) { return 0; }
+void* cd_insert(void*, SEL, void*, void*) {
+    Class c = lookUpClass("NSManagedObject");
+    return c ? allocInstance(c) : nullptr;
+}
+
 void* ilayer_NSSearchPath(long dir, unsigned long, uint32_t) {
     const char* p = dir == 9 ? "/var/mobile/Documents" : dir == 5 ? "/var/mobile/Library" : dir == 13 ? "/var/mobile/Library/Caches" : "/var/mobile/Library";
     return nsArrayMake({nsStringMake(p)});
@@ -276,6 +287,27 @@ void initFoundationMore() {
         addNativeMethod(l, "lock", P(lock_noop));
         addNativeMethod(l, "unlock", P(lock_noop));
         addNativeMethod(l, "tryLock", P(lock_try));
+    }
+    {
+        Class mo = defineNativeClass("NSManagedObjectModel", nso, sizeof(Lock));
+        addNativeClassMethod(mo, "mergedModelFromBundles:", P(cd_newClass));
+        addNativeMethod(mo, "initWithContentsOfURL:", P(cd_self));
+        Class co = defineNativeClass("NSPersistentStoreCoordinator", nso, sizeof(Lock));
+        addNativeMethod(co, "initWithManagedObjectModel:", P(cd_self));
+        addNativeMethod(co, "addPersistentStoreWithType:configuration:URL:options:error:", P(cd_self));
+        Class cx = defineNativeClass("NSManagedObjectContext", nso, sizeof(Lock));
+        addNativeMethod(cx, "init", P(cd_self));
+        addNativeMethod(cx, "initWithConcurrencyType:", P(cd_self));
+        addNativeMethod(cx, "save:", P(cd_yes));
+        addNativeMethod(cx, "hasChanges", P(cd_no));
+        addNativeMethod(cx, "executeFetchRequest:error:", P(cd_emptyFetch));
+        Class fr = defineNativeClass("NSFetchRequest", nso, sizeof(Lock));
+        addNativeMethod(fr, "initWithEntityName:", P(cd_self));
+        addNativeClassMethod(fr, "fetchRequestWithEntityName:", P(+[](void* c, SEL, void*) { return allocInstance(static_cast<Class>(c)); }));
+        Class ed = defineNativeClass("NSEntityDescription", nso, sizeof(Lock));
+        addNativeClassMethod(ed, "insertNewObjectForEntityForName:inManagedObjectContext:", P(cd_insert));
+        addNativeClassMethod(ed, "entityForName:inManagedObjectContext:", P(cd_insert));
+        defineNativeClass("NSManagedObject", nso, sizeof(Lock));
     }
     gFm = defineNativeClass("NSFileManager", nso, sizeof(Lock));
     addNativeClassMethod(gFm, "defaultManager", P(fm_default));
