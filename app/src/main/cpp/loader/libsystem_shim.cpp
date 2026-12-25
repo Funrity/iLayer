@@ -1,6 +1,7 @@
 #include "libsystem_shim.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <cstring>
 #include <map>
+#include <set>
 
 #include "runner.h"
 
@@ -97,6 +99,40 @@ const char* const kPassthrough[] = {
 // they fail the way the real call would, instead of "succeeding" with 0.
 int g_guestErrno = 0;
 extern "C" {
+// Entropy: OpenSSL seeds itself by reading /dev/urandom (open, fstat, select, read, close). Only that device is
+// reachable from the guest; every other path fails.
+std::mutex g_fdMu;
+std::set<int> g_randFds;
+int shim_open(const char* path, int, ...) {
+    if (!path || (std::strcmp(path, "/dev/urandom") != 0 && std::strcmp(path, "/dev/random") != 0)) return -1;
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        std::lock_guard<std::mutex> lk(g_fdMu);
+        g_randFds.insert(fd);
+    }
+    return fd;
+}
+bool isRandFd(int fd) {
+    std::lock_guard<std::mutex> lk(g_fdMu);
+    return g_randFds.count(fd) != 0;
+}
+long shim_read(int fd, void* buf, unsigned long n) { return isRandFd(fd) ? static_cast<long>(::read(fd, buf, n)) : -1; }
+int shim_fstat(int fd, void* st) {
+    if (!isRandFd(fd)) return -1;
+    std::memset(st, 0, 144);  // sizeof(struct stat) on Darwin arm64
+    return 0;
+}
+int shim_stat(const char* path, void* st) {
+    if (!path || std::strcmp(path, "/dev/urandom") != 0) return -1;
+    std::memset(st, 0, 144);
+    return 0;
+}
+int shim_select(int, void*, void*, void*, void*) { return 1; }  // the only descriptor that can be waited on is always readable
+int shim_close(int fd) {
+    std::lock_guard<std::mutex> lk(g_fdMu);
+    if (g_randFds.erase(fd)) ::close(fd);
+    return 0;
+}
 struct DarwinTimeval { long sec; int usec; };
 int shim_gettimeofday(void* tv, void*) {
     if (!tv) return 0;
@@ -233,6 +269,14 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         m["__DefaultRuneLocale"] = runeLocaleTable();
         for (const char* n : {"_fputc", "_fseek", "_ftell", "_fileno", "_putc", "_fgetc", "_getc"}) m[n] = reinterpret_cast<void*>(&shim_fail);
         m["_ftime"] = reinterpret_cast<void*>(&shim_zero);
+        m["_open"] = reinterpret_cast<void*>(&shim_open);
+        m["_read"] = reinterpret_cast<void*>(&shim_read);
+        m["_fstat"] = reinterpret_cast<void*>(&shim_fstat);
+        m["_fstat$INODE64"] = reinterpret_cast<void*>(&shim_fstat);
+        m["_stat"] = reinterpret_cast<void*>(&shim_stat);
+        m["_stat$INODE64"] = reinterpret_cast<void*>(&shim_stat);
+        m["_select"] = reinterpret_cast<void*>(&shim_select);
+        m["_close"] = reinterpret_cast<void*>(&shim_close);
         m["_gettimeofday"] = reinterpret_cast<void*>(&shim_gettimeofday);
         m["_memset_pattern16"] = reinterpret_cast<void*>(&shim_memset_pattern16);
         m["_perror"] = reinterpret_cast<void*>(&shim_perror);
