@@ -266,6 +266,20 @@ void guestFatal(const std::string& message) {
     if (!tl_ctx) std::abort();
     tl_ctx->crashed = true;
     tl_ctx->crash = message;
+    {   // where in the program was this raised (abort(), a stack check, ...)? walk the frame-pointer chain
+        std::string trace;
+        int shown = 0;
+        uintptr_t fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        for (int depth = 0; depth < 64 && shown < 12 && fp >= tl_ctx->stackLo && fp + 16 <= tl_ctx->stackHi && (fp & 7) == 0; ++depth) {
+            const uintptr_t ret = reinterpret_cast<const uintptr_t*>(fp)[1];
+            const uintptr_t next = reinterpret_cast<const uintptr_t*>(fp)[0];
+            const std::string d = tl_ctx->image->describeAddress(ret);
+            if (d.rfind("image+", 0) == 0) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
+            if (next <= fp) break;
+            fp = next;
+        }
+        if (!trace.empty()) tl_ctx->crash += " [stack: " + trace + "]";
+    }
     siglongjmp(tl_ctx->jb, 3);
 }
 

@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <ctime>
+#include <string>
 #include <condition_variable>
 #include <cstdlib>
 #include <mutex>
@@ -87,7 +89,7 @@ const char* const kPassthrough[] = {
     "isupper", "islower", "isxdigit", "isprint", "ispunct", "usleep", "sleep", "nanosleep", "arc4random", "arc4random_buf",
     "arc4random_uniform", "rand", "srand", "random", "srandom", "time", "sqrt", "sqrtf", "pow", "powf", "floor", "floorf", "ceil",
     "ceilf", "fabs", "fabsf", "fmod", "fmodf", "round", "roundf", "sin", "sinf", "cos", "cosf", "tan", "atan", "atan2", "atan2f",
-    "exp", "log", "log10", "log2", "htons", "htonl", "ntohs", "ntohl", "getenv", "setenv", "unsetenv", "getpagesize", "strerror", "getuid", "geteuid", "getgid", "getegid", "fmin", "fmax", "fminf", "fmaxf", "sched_yield",
+    "exp", "log", "log10", "log2", "htons", "htonl", "ntohs", "ntohl", "getenv", "setenv", "unsetenv", "getpagesize", "strerror", "getuid", "geteuid", "getgid", "getegid", "fmin", "fmax", "fminf", "fmaxf", "sched_yield", "gmtime", "gmtime_r", "localtime", "localtime_r", "mktime", "timegm", "strftime", "difftime", "clock", "inet_addr", "inet_aton", "inet_ntoa",
 };
 
 
@@ -95,6 +97,24 @@ const char* const kPassthrough[] = {
 // they fail the way the real call would, instead of "succeeding" with 0.
 int g_guestErrno = 0;
 extern "C" {
+struct DarwinTimeval { long sec; int usec; };
+int shim_gettimeofday(void* tv, void*) {
+    if (!tv) return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    DarwinTimeval* d = static_cast<DarwinTimeval*>(tv);
+    d->sec = ts.tv_sec;
+    d->usec = static_cast<int>(ts.tv_nsec / 1000);
+    return 0;
+}
+void shim_memset_pattern16(void* b, const void* pat, unsigned long len) {
+    unsigned char* p = static_cast<unsigned char*>(b);
+    for (unsigned long i = 0; i < len; ++i) p[i] = static_cast<const unsigned char*>(pat)[i % 16];
+}
+void shim_perror(const char* msg) {
+    const std::string t = std::string(msg ? msg : "") + (msg && *msg ? ": " : "") + "error\n";
+    guestWrite(2, t.data(), t.size());
+}
 void shim_bzero(void* p, unsigned long n) { std::memset(p, 0, n); }
 
 // dispatch semaphores
@@ -213,6 +233,9 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         m["__DefaultRuneLocale"] = runeLocaleTable();
         for (const char* n : {"_fputc", "_fseek", "_ftell", "_fileno", "_putc", "_fgetc", "_getc"}) m[n] = reinterpret_cast<void*>(&shim_fail);
         m["_ftime"] = reinterpret_cast<void*>(&shim_zero);
+        m["_gettimeofday"] = reinterpret_cast<void*>(&shim_gettimeofday);
+        m["_memset_pattern16"] = reinterpret_cast<void*>(&shim_memset_pattern16);
+        m["_perror"] = reinterpret_cast<void*>(&shim_perror);
         m["_bzero"] = reinterpret_cast<void*>(&shim_bzero);
         m["_dispatch_semaphore_create"] = reinterpret_cast<void*>(&shim_sem_create);
         m["_dispatch_semaphore_signal"] = reinterpret_cast<void*>(&shim_sem_signal);
