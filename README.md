@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.9.11 — random numbers for OpenSSL (/dev/urandom)**
+**Version 0.9.12 — random numbers for OpenSSL (/dev/urandom)**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

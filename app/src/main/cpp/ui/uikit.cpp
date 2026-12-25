@@ -97,17 +97,17 @@ struct Window : View {
     void* root;
     int32_t key, visible;
 };
-struct VC { Class isa; void* view; void* title; int32_t loaded, pad; void* nav; void* presented; void* presenting; };
+struct VC { Class isa; void* view; void* title; int32_t loaded, pad; void* nav; void* presented; void* presenting; void* navItem; };
 struct Scroll : View { double cw, ch; };
 struct Gesture { Class isa; void* target; SEL action; View* view; int64_t taps; int64_t state; };
-struct Nav : VC { void* stack; void* bar; void* content; void* titleLabel; void* backBtn; int32_t barHidden, pad2; };
+struct Nav : VC { void* stack; void* bar; void* content; void* titleLabel; void* backBtn; void* leftBtn; void* rightBtn; void* leftCustom; void* rightCustom; int32_t barHidden, pad2; };
 struct AlertAction { Class isa; void* title; void* handler; int64_t style; };
 struct Alert : VC { void* message; void* actions; int64_t style; };
 struct App { Class isa; void* delegate; Window* keyWindow; };
 struct Touch { Class isa; double x, y; View* view; int64_t phase; };
 struct Timer { Class isa; double interval; void* target; SEL sel; void* userInfo; void* block; int32_t repeats, valid; };
 
-Class gScrollV, gImageView, gGesture, gTapGesture, gNavVC, gAlertVC, gAlertAction, gColor, gFont, gView, gLabel, gControl, gButton, gWindow, gVC, gApp, gScreen, gTouch, gEvent, gLayer, gTimer, gDevice;
+Class gBarItem, gNavItem, gScrollV, gImageView, gGesture, gTapGesture, gNavVC, gAlertVC, gAlertAction, gColor, gFont, gView, gLabel, gControl, gButton, gWindow, gVC, gApp, gScreen, gTouch, gEvent, gLayer, gTimer, gDevice;
 View* V(void* o) { return static_cast<View*>(o); }
 
 // ------------------------------------------------------------------- host state --
@@ -870,7 +870,20 @@ void* nibBuild(NibBuild& b, uint32_t idx) {
     }
     autoreleaseObj(obj);
     b.inst[idx] = obj;
-    if (isKindOf(obj, gView)) {
+    if (gBarItem && isKindOf(obj, gBarItem)) {
+        if (void* t = nibString(b, o.find("UITitle"))) send(obj, "setTitle:", t);
+        if (const auto* cv = o.find("UICustomView"))
+            if (cv->type == 10)
+                if (void* v = nibBuild(b, cv->ref)) send(obj, "setCustomView:", v);
+    } else if (gNavItem && isKindOf(obj, gNavItem)) {
+        if (void* t = nibString(b, o.find("UITitle"))) send(obj, "setTitle:", t);
+        if (const auto* l = o.find("UILeftBarButtonItem"))
+            if (l->type == 10)
+                if (void* it = nibBuild(b, l->ref)) send(obj, "setLeftBarButtonItem:", it);
+        if (const auto* r = o.find("UIRightBarButtonItem"))
+            if (r->type == 10)
+                if (void* it = nibBuild(b, r->ref)) send(obj, "setRightBarButtonItem:", it);
+    } else if (isKindOf(obj, gView)) {
         b.views++;
         nibApplyView(b, obj, o);
         for (uint32_t sub : nibList(b, o.find("UISubviews"))) {
@@ -884,6 +897,10 @@ void* nibBuild(NibBuild& b, uint32_t idx) {
                     if (isKindOf(view, gView)) gPendingViews[obj] = retainObj(view);
         const std::string nn = nibStr(b, o.find("UINibName"));
         if (!nn.empty()) gVcNibNames[obj] = nn;
+        if (const auto* ni = o.find("UINavigationItem"))
+            if (ni->type == 10)
+                if (void* item = nibBuild(b, ni->ref))
+                    if (gNavItem && isKindOf(item, gNavItem)) setObj(&static_cast<VC*>(obj)->navItem, item);
         if (const auto* t = nibFindDeep(b, o, "UITitle"))
             if (void* s = nibString(b, t)) send(obj, "setTitle:", s);
     }
@@ -1183,6 +1200,7 @@ void vc_dealloc(void* s, SEL) {
     VC* vc = static_cast<VC*>(s);
     setObj(&vc->view, nullptr);
     setObj(&vc->title, nullptr);
+    setObj(&vc->navItem, nullptr);
     nsobjectDealloc(s);
 }
 void vc_noopBool(void*, SEL, uint32_t) {}
@@ -1684,6 +1702,115 @@ void vc_dismiss(void* s, SEL, uint32_t, void* completion) {
     callBlock0(completion);
 }
 
+// UIBarButtonItem / UINavigationItem (shown in the navigation bar)
+struct BarItem { Class isa; void* title; void* custom; void* target; SEL action; int32_t enabled, pad; };
+struct NavItem { Class isa; void* title; void* left; void* right; void* titleView; };
+void* bi_init(void* s, SEL) { static_cast<BarItem*>(s)->enabled = 1; return s; }
+void* bi_initTitle(void* s, SEL, void* title, long, void* target, SEL action) {
+    BarItem* b = static_cast<BarItem*>(s);
+    b->enabled = 1; setObj(&b->title, title); b->target = target; b->action = action;
+    return s;
+}
+void* bi_initSys(void* s, SEL, long sys, void* target, SEL action) {
+    static const char* names[] = {"Done", "Cancel", "Edit", "Save", "+", "Flex", "Fixed", "Compose", "Reply", "Action", "Organize", "Bookmarks", "Search", "Refresh", "Stop", "Camera", "Trash", "Play", "Pause", "Rewind", "Forward"};
+    const char* n = (sys >= 0 && sys < 21) ? names[sys] : "";
+    return bi_initTitle(s, nullptr, nsStringMake(n), 0, target, action);
+}
+void* bi_initImage(void* s, SEL, void*, long, void* target, SEL action) { return bi_initTitle(s, nullptr, nullptr, 0, target, action); }
+void* bi_initCustom(void* s, SEL, void* v) {
+    BarItem* b = static_cast<BarItem*>(s);
+    b->enabled = 1; setObj(&b->custom, v);
+    return s;
+}
+void* bi_title(void* s, SEL) { return static_cast<BarItem*>(s)->title; }
+void bi_setTitle(void* s, SEL, void* t) { setObj(&static_cast<BarItem*>(s)->title, t); }
+void* bi_custom(void* s, SEL) { return static_cast<BarItem*>(s)->custom; }
+void bi_setCustom(void* s, SEL, void* v) { setObj(&static_cast<BarItem*>(s)->custom, v); }
+int bi_enabled(void* s, SEL) { return static_cast<BarItem*>(s)->enabled; }
+void bi_setEnabled(void* s, SEL, int e) { static_cast<BarItem*>(s)->enabled = e; }
+void* bi_target(void* s, SEL) { return static_cast<BarItem*>(s)->target; }
+void bi_setTarget(void* s, SEL, void* t) { static_cast<BarItem*>(s)->target = t; }
+void bi_setAction(void* s, SEL, SEL a) { static_cast<BarItem*>(s)->action = a; }
+void bi_noop(void*, SEL, void*) {}
+void bi_dealloc(void* s, SEL) {
+    BarItem* b = static_cast<BarItem*>(s);
+    setObj(&b->title, nullptr); setObj(&b->custom, nullptr);
+    nsobjectDealloc(s);
+}
+void* ni_title(void* s, SEL) { return static_cast<NavItem*>(s)->title; }
+void ni_setTitle(void* s, SEL, void* t) { setObj(&static_cast<NavItem*>(s)->title, t); }
+void* ni_left(void* s, SEL) { return static_cast<NavItem*>(s)->left; }
+void ni_setLeft(void* s, SEL, void* v) { setObj(&static_cast<NavItem*>(s)->left, v); }
+void ni_setLeftAnim(void* s, SEL, void* v, int) { setObj(&static_cast<NavItem*>(s)->left, v); }
+void* ni_right(void* s, SEL) { return static_cast<NavItem*>(s)->right; }
+void ni_setRight(void* s, SEL, void* v) { setObj(&static_cast<NavItem*>(s)->right, v); }
+void ni_setRightAnim(void* s, SEL, void* v, int) { setObj(&static_cast<NavItem*>(s)->right, v); }
+void ni_setLeftArr(void* s, SEL, void* a) {
+    if (a && send<unsigned long>(a, "count")) setObj(&static_cast<NavItem*>(s)->left, send<void*>(a, "objectAtIndex:", 0ul));
+}
+void ni_setRightArr(void* s, SEL, void* a) {
+    if (a && send<unsigned long>(a, "count")) setObj(&static_cast<NavItem*>(s)->right, send<void*>(a, "objectAtIndex:", 0ul));
+}
+void ni_dealloc(void* s, SEL) {
+    NavItem* n = static_cast<NavItem*>(s);
+    setObj(&n->title, nullptr); setObj(&n->left, nullptr); setObj(&n->right, nullptr); setObj(&n->titleView, nullptr);
+    nsobjectDealloc(s);
+}
+void* vc_navigationItem(void* s, SEL) {
+    VC* vc = static_cast<VC*>(s);
+    if (!vc->navItem) {
+        void* it = send<void*>(send<void*>(gNavItem, "alloc"), "init");
+        setObj(&vc->navItem, it);
+        releaseObj(it);
+    }
+    return vc->navItem;
+}
+
+void navPlaceItems(Nav* n, NavItem* ni) {
+    View* bar = V(n->bar);
+    for (void** c : {&n->leftCustom, &n->rightCustom})
+        if (*c) { removeSub(V(*c)); *c = nullptr; }
+    const double w = bar->frame.w;
+    for (int side = 0; side < 2; ++side) {
+        Button* btn = static_cast<Button*>(side ? n->rightBtn : n->leftBtn);
+        void** custom = side ? &n->rightCustom : &n->leftCustom;
+        BarItem* it = ni ? static_cast<BarItem*>(side ? ni->right : ni->left) : nullptr;
+        if (side == 0 && (!it) && static_cast<VC*>(nullptr) == nullptr) {}
+        if (!btn) continue;
+        btn->hidden = 1;
+        if (!it) continue;
+        if (it->custom && isKindOf(it->custom, gView)) {
+            View* cv = V(it->custom);
+            const double cw = cv->frame.w > 1 ? cv->frame.w : 44, ch = cv->frame.h > 1 ? cv->frame.h : 44;
+            cv->frame = {side ? w - cw - 8 : 8, 20 + (44 - ch) / 2, cw, ch};
+            cv->autoresize = side ? 1 : 4;
+            insertSub(bar, cv, -1);
+            *custom = cv;
+        } else if (it->title) {
+            btn->hidden = 0;
+            setObj(&btn->titles[0], it->title);
+            btn->frame = {side ? w - 88 : 4, 20, 84, 44};
+            btn->autoresize = side ? 1 : 4;
+        }
+    }
+}
+void nav_ilayerLeft(void* s, SEL, void*) {
+    Nav* n = static_cast<Nav*>(s);
+    const unsigned long c = n->stack ? send<unsigned long>(n->stack, "count") : 0;
+    VC* top = c ? static_cast<VC*>(send<void*>(n->stack, "objectAtIndex:", c - 1)) : nullptr;
+    NavItem* ni = top ? static_cast<NavItem*>(top->navItem) : nullptr;
+    BarItem* it = ni ? static_cast<BarItem*>(ni->left) : nullptr;
+    if (it && it->target && it->action && it->enabled) send(it->target, it->action, it);
+}
+void nav_ilayerRight(void* s, SEL, void*) {
+    Nav* n = static_cast<Nav*>(s);
+    const unsigned long c = n->stack ? send<unsigned long>(n->stack, "count") : 0;
+    VC* top = c ? static_cast<VC*>(send<void*>(n->stack, "objectAtIndex:", c - 1)) : nullptr;
+    NavItem* ni = top ? static_cast<NavItem*>(top->navItem) : nullptr;
+    BarItem* it = ni ? static_cast<BarItem*>(ni->right) : nullptr;
+    if (it && it->target && it->action && it->enabled) send(it->target, it->action, it);
+}
+
 // UINavigationController: a 64 pt bar (status + title + back) above the top controller's view
 void navRefresh(Nav* n) {
     if (!n->view) return;
@@ -1702,9 +1829,14 @@ void navRefresh(Nav* n) {
         v->autoresize = 18;
         insertSub(content, v, -1);
         static_cast<Label*>(n->titleLabel)->text ? (void)0 : (void)0;
-        setObj(&static_cast<Label*>(n->titleLabel)->text, top->title);
+        NavItem* ni = static_cast<NavItem*>(top->navItem);
+        setObj(&static_cast<Label*>(n->titleLabel)->text, (ni && ni->title) ? ni->title : top->title);
+        navPlaceItems(n, ni);
+    } else {
+        navPlaceItems(n, nullptr);
     }
     V(n->backBtn)->hidden = count <= 1;
+    if (count > 1) { V(n->leftBtn)->hidden = 1; if (n->leftCustom) V(n->leftCustom)->hidden = 1; }
 }
 void nav_loadView(void* s, SEL) {
     Nav* n = static_cast<Nav*>(s);
@@ -1724,8 +1856,17 @@ void nav_loadView(void* s, SEL) {
     back->frame = {4, 20, 80, 44};
     setObj(&back->titles[0], nsStringMake("\u2039 Back"));
     ctl_addTarget(back, nullptr, n, S("ilayerPop:"), 64);
+    Button* lb = static_cast<Button*>(btn_withType(gButton, nullptr, 1));
+    Button* rb = static_cast<Button*>(btn_withType(gButton, nullptr, 1));
+    lb->frame = {4, 20, 84, 44}; rb->frame = {w - 88, 20, 84, 44};
+    lb->hidden = 1; rb->hidden = 1;
+    ctl_addTarget(lb, nullptr, n, "ilayerLeft:", 64);
+    ctl_addTarget(rb, nullptr, n, "ilayerRight:", 64);
     insertSub(bar, title, -1);
+    insertSub(bar, lb, -1);
+    insertSub(bar, rb, -1);
     insertSub(bar, back, -1);
+    n->leftBtn = lb; n->rightBtn = rb;
     insertSub(root, content, -1);
     insertSub(root, bar, -1);
     n->content = content; n->bar = bar; n->titleLabel = title; n->backBtn = back;
@@ -2012,6 +2153,44 @@ void definePlaceholderViews() {
     addNativeMethod(gNavVC, "popViewControllerAnimated:", P(nav_pop));
     addNativeMethod(gNavVC, "popToRootViewControllerAnimated:", P(nav_popToRoot));
     addNativeMethod(gNavVC, "ilayerPop:", P(nav_ilayerPop));
+    addNativeMethod(gNavVC, "ilayerLeft:", P(nav_ilayerLeft));
+    addNativeMethod(gNavVC, "ilayerRight:", P(nav_ilayerRight));
+    {
+        Class nso = lookUpClass("NSObject");
+        gBarItem = defineNativeClass("UIBarButtonItem", nso, sizeof(BarItem));
+        addNativeMethod(gBarItem, "init", P(bi_init));
+        addNativeMethod(gBarItem, "initWithCoder:", P(bi_init));
+        addNativeMethod(gBarItem, "initWithTitle:style:target:action:", P(bi_initTitle));
+        addNativeMethod(gBarItem, "initWithBarButtonSystemItem:target:action:", P(bi_initSys));
+        addNativeMethod(gBarItem, "initWithImage:style:target:action:", P(bi_initImage));
+        addNativeMethod(gBarItem, "initWithCustomView:", P(bi_initCustom));
+        addNativeMethod(gBarItem, "title", P(bi_title));
+        addNativeMethod(gBarItem, "setTitle:", P(bi_setTitle));
+        addNativeMethod(gBarItem, "customView", P(bi_custom));
+        addNativeMethod(gBarItem, "setCustomView:", P(bi_setCustom));
+        addNativeMethod(gBarItem, "isEnabled", P(bi_enabled));
+        addNativeMethod(gBarItem, "setEnabled:", P(bi_setEnabled));
+        addNativeMethod(gBarItem, "target", P(bi_target));
+        addNativeMethod(gBarItem, "setTarget:", P(bi_setTarget));
+        addNativeMethod(gBarItem, "setAction:", P(bi_setAction));
+        addNativeMethod(gBarItem, "setTintColor:", P(bi_noop));
+        addNativeMethod(gBarItem, "setImage:", P(bi_noop));
+        addNativeMethod(gBarItem, "dealloc", P(bi_dealloc));
+        gNavItem = defineNativeClass("UINavigationItem", nso, sizeof(NavItem));
+        addNativeMethod(gNavItem, "initWithCoder:", P(+[](void* s, SEL) { return s; }));
+        addNativeMethod(gNavItem, "title", P(ni_title));
+        addNativeMethod(gNavItem, "setTitle:", P(ni_setTitle));
+        addNativeMethod(gNavItem, "leftBarButtonItem", P(ni_left));
+        addNativeMethod(gNavItem, "setLeftBarButtonItem:", P(ni_setLeft));
+        addNativeMethod(gNavItem, "setLeftBarButtonItem:animated:", P(ni_setLeftAnim));
+        addNativeMethod(gNavItem, "rightBarButtonItem", P(ni_right));
+        addNativeMethod(gNavItem, "setRightBarButtonItem:", P(ni_setRight));
+        addNativeMethod(gNavItem, "setRightBarButtonItem:animated:", P(ni_setRightAnim));
+        addNativeMethod(gNavItem, "setLeftBarButtonItems:", P(ni_setLeftArr));
+        addNativeMethod(gNavItem, "setRightBarButtonItems:", P(ni_setRightArr));
+        addNativeMethod(gNavItem, "dealloc", P(ni_dealloc));
+        addNativeMethod(gVC, "navigationItem", P(vc_navigationItem));
+    }
     addNativeMethod(gNavVC, "viewControllers", P(nav_viewControllers));
     addNativeMethod(gNavVC, "topViewController", P(nav_top));
     addNativeMethod(gNavVC, "visibleViewController", P(nav_top));
