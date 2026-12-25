@@ -3,7 +3,10 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <cstring>
 #include <map>
 
@@ -84,7 +87,7 @@ const char* const kPassthrough[] = {
     "isupper", "islower", "isxdigit", "isprint", "ispunct", "usleep", "sleep", "nanosleep", "arc4random", "arc4random_buf",
     "arc4random_uniform", "rand", "srand", "random", "srandom", "time", "sqrt", "sqrtf", "pow", "powf", "floor", "floorf", "ceil",
     "ceilf", "fabs", "fabsf", "fmod", "fmodf", "round", "roundf", "sin", "sinf", "cos", "cosf", "tan", "atan", "atan2", "atan2f",
-    "exp", "log", "log10", "log2", "htons", "htonl", "ntohs", "ntohl", "getenv", "setenv", "unsetenv", "getpagesize", "strerror", "bzero",
+    "exp", "log", "log10", "log2", "htons", "htonl", "ntohs", "ntohl", "getenv", "setenv", "unsetenv", "getpagesize", "strerror", "getuid", "geteuid", "getgid", "getegid", "fmin", "fmax", "fminf", "fmaxf", "sched_yield",
 };
 
 
@@ -92,10 +95,83 @@ const char* const kPassthrough[] = {
 // they fail the way the real call would, instead of "succeeding" with 0.
 int g_guestErrno = 0;
 extern "C" {
+void shim_bzero(void* p, unsigned long n) { std::memset(p, 0, n); }
+
+// dispatch semaphores
+struct GuestSem {
+    std::mutex mu;
+    std::condition_variable cv;
+    long value;
+};
+void* shim_sem_create(long v) {
+    if (v < 0) return nullptr;
+    GuestSem* s = new GuestSem;
+    s->value = v;
+    return s;
+}
+long shim_sem_signal(void* h) {
+    GuestSem* s = static_cast<GuestSem*>(h);
+    if (!s) return 0;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        ++s->value;
+    }
+    s->cv.notify_one();
+    return 0;
+}
+long shim_sem_wait(void* h, unsigned long long when) {
+    GuestSem* s = static_cast<GuestSem*>(h);
+    if (!s) return 1;
+    std::unique_lock<std::mutex> lk(s->mu);
+    auto ready = [&] { return s->value > 0; };
+    if (when == ~0ull) s->cv.wait(lk, ready);
+    else if (!s->cv.wait_for(lk, std::chrono::milliseconds(when == 0 ? 0 : 2000), ready)) return 1;  // DISPATCH_TIME_NOW or a deadline
+    --s->value;
+    return 0;
+}
+void shim_sem_release(void*) {}
 long shim_fail() { g_guestErrno = 1; return -1; }
 long shim_zero() { return 0; }
 long shim_one() { return 1; }
 int* shim_error_loc() { return &g_guestErrno; }
+}
+
+// Darwin's ctype is table driven: isalpha() & co. read __DefaultRuneLocale.__runetype[c] or call ___maskrune(c, mask).
+unsigned int runeMask(int c) {
+    if (c < 0 || c > 127) return 0;
+    unsigned int m = 0;
+    const bool up = c >= 'A' && c <= 'Z', lo = c >= 'a' && c <= 'z', dg = c >= '0' && c <= '9';
+    if (up || lo) m |= 0x100;                       // alpha
+    if (c < 32 || c == 127) m |= 0x200;             // cntrl
+    if (dg) m |= 0x400;                             // digit
+    if (c > 32 && c < 127) m |= 0x800;              // graph
+    if (lo) m |= 0x1000;                            // lower
+    if (c >= 32 && c < 127) m |= 0x40000;           // print
+    if (c > 32 && c < 127 && !up && !lo && !dg) m |= 0x2000;  // punct
+    if (c == ' ' || (c >= 9 && c <= 13)) m |= 0x4000;         // space
+    if (up) m |= 0x8000;                            // upper
+    if (dg || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) m |= 0x10000;  // xdigit
+    if (c == ' ' || c == '\t') m |= 0x20000;        // blank
+    if (dg) m |= 0x400 | 0x0;                       // (digit also carries its value in the low byte on Darwin; not needed here)
+    return m;
+}
+extern "C" int shim_maskrune(int c, unsigned long mask) { return static_cast<int>(runeMask(c) & mask); }
+void* runeLocaleTable() {
+    static unsigned char block[4200];
+    static bool built = false;
+    if (!built) {
+        built = true;
+        std::memcpy(block, "RuneMagA", 8);
+        std::memcpy(block + 8, "NONE", 4);
+        for (int c = 0; c < 256; ++c) {
+            const unsigned int m = runeMask(c);
+            std::memcpy(block + 60 + 4 * c, &m, 4);
+            const int lower = (c >= 'A' && c <= 'Z') ? c + 32 : c, upper = (c >= 'a' && c <= 'z') ? c - 32 : c;
+            std::memcpy(block + 60 + 1024 + 4 * c, &lower, 4);
+            std::memcpy(block + 60 + 2048 + 4 * c, &upper, 4);
+        }
+    }
+    return block;
 }
 extern "C" {
 void* shim_memcpy_chk(void* d, const void* s, unsigned long n, unsigned long) { return std::memcpy(d, s, n); }
@@ -133,6 +209,14 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         for (const char* n : {"_close", "_fclose", "_ferror", "_fflush", "_fopen", "_fread", "_fwrite", "_fgets", "_fputs", "_gethostbyname", "_freeaddrinfo"})
             m[n] = reinterpret_cast<void*>(&shim_zero);
         m["_feof"] = reinterpret_cast<void*>(&shim_one);
+        m["___maskrune"] = reinterpret_cast<void*>(&shim_maskrune);
+        m["__DefaultRuneLocale"] = runeLocaleTable();
+        for (const char* n : {"_fputc", "_fseek", "_ftell", "_fileno", "_putc", "_fgetc", "_getc"}) m[n] = reinterpret_cast<void*>(&shim_fail);
+        m["_ftime"] = reinterpret_cast<void*>(&shim_zero);
+        m["_bzero"] = reinterpret_cast<void*>(&shim_bzero);
+        m["_dispatch_semaphore_create"] = reinterpret_cast<void*>(&shim_sem_create);
+        m["_dispatch_semaphore_signal"] = reinterpret_cast<void*>(&shim_sem_signal);
+        m["_dispatch_semaphore_wait"] = reinterpret_cast<void*>(&shim_sem_wait);
         m["___error"] = reinterpret_cast<void*>(&shim_error_loc);
         return m;
     }();

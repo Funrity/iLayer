@@ -1,6 +1,6 @@
 # iLayer
 
-**Version 0.9.7 — strerror and failing syscalls, NSString paths, parentViewController**
+**Version 0.9.8 — bzero, printf family, dispatch semaphores, ctype tables**
 
 iLayer is an experimental native compatibility layer that aims to eventually run
 simple iOS applications (`.ipa`) directly on Android ARM64. It is conceptually

@@ -811,6 +811,30 @@ int ilayer_printf_impl(const char* fmt, const uint64_t* va) {
     loader::guestWrite(1, o.data(), o.size());
     return static_cast<int>(o.size());
 }
+int ilayer_sprintf_impl(char* buf, const char* fmt, const uint64_t* va) {
+    const std::string o = formatWithArgs(fmt, va);
+    std::memcpy(buf, o.c_str(), o.size() + 1);
+    return static_cast<int>(o.size());
+}
+int ilayer_snprintf_impl(char* buf, unsigned long n, const char* fmt, const uint64_t* va) {
+    const std::string o = formatWithArgs(fmt, va);
+    if (n > 0) {
+        const size_t c = std::min<size_t>(o.size(), n - 1);
+        std::memcpy(buf, o.data(), c);
+        buf[c] = 0;
+    }
+    return static_cast<int>(o.size());
+}
+int ilayer_sprintf_chk_impl(char* buf, int, unsigned long, const char* fmt, const uint64_t* va) { return ilayer_sprintf_impl(buf, fmt, va); }
+int ilayer_snprintf_chk_impl(char* buf, unsigned long n, int, unsigned long, const char* fmt, const uint64_t* va) {
+    return ilayer_snprintf_impl(buf, n, fmt, va);
+}
+int ilayer_fprintf_impl(void* file, const char* fmt, const uint64_t* va) {  // every stream is stderr here (no FILE objects)
+    (void)file;
+    const std::string o = formatWithArgs(fmt, va);
+    loader::guestWrite(2, o.data(), o.size());
+    return static_cast<int>(o.size());
+}
 void* ilayer_NSStringFromClass(void* cls) { return cls ? retStr(classNameOf(static_cast<Class>(cls))) : nullptr; }
 void ilayer_objc_enumerationMutation(void*) { loader::guestFatal("Collection was mutated while being enumerated."); }
 void* ilayer_NSClassFromString(void* name) { return name ? lookUpClass(sv(name)) : nullptr; }
@@ -960,6 +984,11 @@ void blockRelease(void* block) { ilayer_Block_release(block); }
     __asm__(".text\n.p2align 4\n.globl " #NAME "\n.type " #NAME ", %function\n" #NAME ":\n  mov " #REG ", sp\n  b " #IMPL "\n.size " #NAME ", .-" #NAME "\n");
 ILAYER_VA_STUB(ilayer_va_NSLog, ilayer_NSLog_impl, x1)
 ILAYER_VA_STUB(ilayer_va_printf, ilayer_printf_impl, x1)
+ILAYER_VA_STUB(ilayer_va_sprintf, ilayer_sprintf_impl, x2)
+ILAYER_VA_STUB(ilayer_va_snprintf, ilayer_snprintf_impl, x3)
+ILAYER_VA_STUB(ilayer_va_sprintf_chk, ilayer_sprintf_chk_impl, x4)
+ILAYER_VA_STUB(ilayer_va_snprintf_chk, ilayer_snprintf_chk_impl, x5)
+ILAYER_VA_STUB(ilayer_va_fprintf, ilayer_fprintf_impl, x2)
 ILAYER_VA_STUB(ilayer_va_stringWithFormat, str_cls_withFormat_impl, x3)
 ILAYER_VA_STUB(ilayer_va_initWithFormat, str_initWithFormat_impl, x3)
 ILAYER_VA_STUB(ilayer_va_appendFormat, str_appendFormat_impl, x3)
@@ -969,6 +998,11 @@ ILAYER_VA_STUB(ilayer_va_dictWithObjectsAndKeys, dict_cls_withObjectsAndKeys_imp
 #define ILAYER_VA_STUB(NAME, IMPL, REG) extern "C" void NAME() { std::abort(); }
 ILAYER_VA_STUB(ilayer_va_NSLog, 0, 0)
 ILAYER_VA_STUB(ilayer_va_printf, 0, 0)
+ILAYER_VA_STUB(ilayer_va_sprintf, 0, 0)
+ILAYER_VA_STUB(ilayer_va_snprintf, 0, 0)
+ILAYER_VA_STUB(ilayer_va_sprintf_chk, 0, 0)
+ILAYER_VA_STUB(ilayer_va_snprintf_chk, 0, 0)
+ILAYER_VA_STUB(ilayer_va_fprintf, 0, 0)
 ILAYER_VA_STUB(ilayer_va_stringWithFormat, 0, 0)
 ILAYER_VA_STUB(ilayer_va_initWithFormat, 0, 0)
 ILAYER_VA_STUB(ilayer_va_appendFormat, 0, 0)
@@ -979,6 +1013,11 @@ ILAYER_VA_STUB(ilayer_va_dictWithObjectsAndKeys, 0, 0)
 extern "C" {
 void ilayer_va_NSLog();
 void ilayer_va_printf();
+void ilayer_va_sprintf();
+void ilayer_va_snprintf();
+void ilayer_va_sprintf_chk();
+void ilayer_va_snprintf_chk();
+void ilayer_va_fprintf();
 void ilayer_va_stringWithFormat();
 void ilayer_va_initWithFormat();
 void ilayer_va_appendFormat();
@@ -1183,6 +1222,11 @@ void* foundationResolve(const std::string& symbol) {
     if (symbol == "_objc_enumerationMutation") return P(ilayer_objc_enumerationMutation);
     if (symbol == "_NSLog") return P(ilayer_va_NSLog);
     if (symbol == "_printf") return P(ilayer_va_printf);
+    if (symbol == "_sprintf") return P(ilayer_va_sprintf);
+    if (symbol == "_snprintf") return P(ilayer_va_snprintf);
+    if (symbol == "___sprintf_chk") return P(ilayer_va_sprintf_chk);
+    if (symbol == "___snprintf_chk") return P(ilayer_va_snprintf_chk);
+    if (symbol == "_fprintf") return P(ilayer_va_fprintf);
     if (symbol == "_NSStringFromClass") return P(ilayer_NSStringFromClass);
     if (symbol == "_NSClassFromString") return P(ilayer_NSClassFromString);
     return nullptr;
