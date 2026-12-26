@@ -309,6 +309,27 @@ void initFoundationMore() {
         addNativeClassMethod(ed, "entityForName:inManagedObjectContext:", P(cd_insert));
         defineNativeClass("NSManagedObject", nso, sizeof(Lock));
     }
+    {
+        Class cx = lookUpClass("NSManagedObjectContext");
+        addNativeMethod(cx, "setPersistentStoreCoordinator:", P(+[](void*, SEL, void*) {}));
+        addNativeMethod(cx, "setMergePolicy:", P(+[](void*, SEL, void*) {}));
+        Class fr = lookUpClass("NSFetchRequest");
+        addNativeMethod(fr, "setEntity:", P(+[](void*, SEL, void*) {}));
+        addNativeMethod(fr, "setAffectedStores:", P(+[](void*, SEL, void*) {}));
+        addNativeMethod(fr, "setPredicate:", P(+[](void*, SEL, void*) {}));
+        addNativeMethod(fr, "setSortDescriptors:", P(+[](void*, SEL, void*) {}));
+        addNativeMethod(lookUpClass("NSPersistentStoreCoordinator"), "persistentStoreForURL:", P(cd_self));
+        addNativeMethod(lookUpClass("NSManagedObject"), "initWithEntity:insertIntoManagedObjectContext:", P(cd_self));
+        addNativeMethod(lookUpClass("NSArray"), "makeObjectsPerformSelector:", P(+[](void* self, SEL, SEL sel) {
+            const unsigned long n = send<unsigned long>(self, "count");
+            for (unsigned long i = 0; i < n; ++i) send(send<void*>(self, "objectAtIndex:", i), sel);
+        }));
+        addNativeMethod(ms, "addObjectsFromArray:", P(+[](void* self, SEL, void* arr) {
+            if (!arr) return;
+            const unsigned long n = send<unsigned long>(arr, "count");
+            for (unsigned long i = 0; i < n; ++i) send(self, "addObject:", send<void*>(arr, "objectAtIndex:", i));
+        }));
+    }
     gFm = defineNativeClass("NSFileManager", nso, sizeof(Lock));
     addNativeClassMethod(gFm, "defaultManager", P(fm_default));
     addNativeMethod(gFm, "fileExistsAtPath:", P(fm_no));

@@ -365,6 +365,31 @@ void testUIKitNative() {
     ui::hostReset();
 }
 
+
+long dsSections(void*, objc::SEL, void*) { return 1; }
+long dsItems(void*, objc::SEL, void*, long) { return 3; }
+void* dsCell(void* self, objc::SEL, void* cv, void* path) {
+    (void)self;
+    return uitest::tsend(cv, "dequeueReusableCellWithReuseIdentifier:forIndexPath:", static_cast<void*>(nullptr), path);
+}
+void testCollection() {
+    using namespace uitest;
+    ui::hostReset();
+    objc::Class ds = objc::detail::defineNativeClass("CollTestDS", objc::lookUpClass("NSObject"), sizeof(void*));
+    objc::detail::addNativeMethod(ds, "numberOfSectionsInCollectionView:", reinterpret_cast<void*>(dsSections));
+    objc::detail::addNativeMethod(ds, "collectionView:numberOfItemsInSection:", reinterpret_cast<void*>(dsItems));
+    objc::detail::addNativeMethod(ds, "collectionView:cellForItemAtIndexPath:", reinterpret_cast<void*>(dsCell));
+    void* src = csend("CollTestDS", "new");
+    void* cv = tsend(csend("UICollectionView", "alloc"), "initWithFrame:", Rect{0, 0, 390, 600});
+    tsend(cv, "setDataSource:", src);
+    tsend(cv, "reloadData");
+    void* subs = tsend(cv, "subviews");
+    CHECK(tsend<unsigned long>(subs, "count") == 3);
+    // appearance proxy and UIImage exist
+    CHECK(csend("UIView", "appearance") != nullptr);
+    CHECK(csend("NSIndexPath", "indexPathForItem:inSection:", 2l, 1l) != nullptr);
+}
+
 void testUIKitMore() {
     using namespace uitest;
     ui::hostReset();
@@ -697,6 +722,7 @@ int main() {
     testUIKitMore();
     testStoryboard();
     testStoryboardSwapper();
+    testCollection();
     testObjcRegistration();
     testSelfTest();
     testErrors();

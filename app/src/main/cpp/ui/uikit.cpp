@@ -1702,6 +1702,126 @@ void vc_dismiss(void* s, SEL, uint32_t, void* completion) {
     callBlock0(completion);
 }
 
+// ---- UICollectionView / UITableView: datasource-driven cells, flow layout -------------------
+struct IdxPath { Class isa; int64_t section, item; };
+Class gIdx;
+void* idx_collection(void* cls, SEL, long item, long section) {
+    IdxPath* p = static_cast<IdxPath*>(allocInstance(static_cast<Class>(cls)));
+    p->section = section; p->item = item;
+    return autoreleaseObj(p);
+}
+long idx_item(void* s, SEL) { return static_cast<IdxPath*>(s)->item; }
+long idx_section(void* s, SEL) { return static_cast<IdxPath*>(s)->section; }
+struct CollInfo { void* ds = nullptr; void* delegate = nullptr; std::map<std::string, Class> reg; std::vector<void*> cells; };
+std::map<void*, CollInfo>& collMap() { static std::map<void*, CollInfo> m; return m; }
+void coll_setDS(void* s, SEL, void* d) { collMap()[s].ds = d; }
+void coll_setDelegate(void* s, SEL, void* d) { collMap()[s].delegate = d; }
+void* coll_ds(void* s, SEL) { return collMap()[s].ds; }
+void* coll_delegate(void* s, SEL) { return collMap()[s].delegate; }
+void coll_registerClass(void* s, SEL, void* cls, void* ident) {
+    if (cls && ident) collMap()[s].reg[nsStringValue(ident)] = static_cast<Class>(cls);
+}
+void* coll_dequeue(void* s, SEL, void* ident, void*) {
+    auto& ci = collMap()[s];
+    Class c = nullptr;
+    if (ident) { auto it = ci.reg.find(nsStringValue(ident)); if (it != ci.reg.end()) c = it->second; }
+    if (!c) c = lookUpClass("UICollectionViewCell");
+    void* cell = send<void*>(send<void*>(c, "alloc"), "initWithFrame:", Rect{0, 0, 100, 100});
+    return autoreleaseObj(cell);
+}
+void* table_dequeue(void* s, SEL, void* ident) {
+    auto& ci = collMap()[s];
+    if (!ident) return nullptr;
+    auto it = ci.reg.find(nsStringValue(ident));
+    if (it == ci.reg.end()) return nullptr;
+    return autoreleaseObj(send<void*>(send<void*>(it->second, "alloc"), "initWithFrame:", Rect{0, 0, 320, 44}));
+}
+void* table_dequeue2(void* s, SEL, void* ident, void*) {
+    void* c = table_dequeue(s, nullptr, ident);
+    if (c) return c;
+    return autoreleaseObj(send<void*>(send<void*>(lookUpClass("UITableViewCell"), "alloc"), "initWithFrame:", Rect{0, 0, 320, 44}));
+}
+void coll_reload(void* s, SEL) {
+    auto& ci = collMap()[s];
+    for (void* c : ci.cells) removeSub(V(c));
+    ci.cells.clear();
+    void* ds = ci.ds;
+    if (!ds) return;
+    const bool table = isKindOf(s, lookUpClass("UITableView"));
+    const double w = V(s)->frame.w;
+    long sections = 1;
+    if (responds(ds, table ? "numberOfSectionsInTableView:" : "numberOfSectionsInCollectionView:"))
+        sections = send<long>(ds, table ? "numberOfSectionsInTableView:" : "numberOfSectionsInCollectionView:", s);
+    double x = 10, y = 10, rowH = 0;
+    if (table) y = 0;
+    for (long sec = 0; sec < sections && sec < 16; ++sec) {
+        const long n = send<long>(ds, table ? "tableView:numberOfRowsInSection:" : "collectionView:numberOfItemsInSection:", s, sec);
+        for (long i = 0; i < n && i < 500; ++i) {
+            void* path = idx_collection(gIdx, nullptr, i, sec);
+            void* cell = send<void*>(ds, table ? "tableView:cellForRowAtIndexPath:" : "collectionView:cellForItemAtIndexPath:", s, path);
+            if (!cell || !isKindOf(cell, gView)) continue;
+            View* cv = V(cell);
+            if (table) {
+                double h = 44;
+                if (ci.delegate && responds(ci.delegate, "tableView:heightForRowAtIndexPath:"))
+                    h = send<double>(ci.delegate, "tableView:heightForRowAtIndexPath:", s, path);
+                setFrameInternal(cv, {0, y, w, h});
+                y += h;
+            } else {
+                Size z{cv->frame.w > 1 ? cv->frame.w : 100, cv->frame.h > 1 ? cv->frame.h : 100};
+                if (ci.delegate && responds(ci.delegate, "collectionView:layout:sizeForItemAtIndexPath:"))
+                    z = send<Size>(ci.delegate, "collectionView:layout:sizeForItemAtIndexPath:", s, nullptr, path);
+                if (x + z.w > w - 10 && x > 10) { x = 10; y += rowH + 10; rowH = 0; }
+                setFrameInternal(cv, {x, y, z.w, z.h});
+                x += z.w + 10;
+                rowH = std::max(rowH, z.h);
+            }
+            insertSub(V(s), cv, -1);
+            ci.cells.push_back(cell);
+        }
+    }
+    Scroll* sc = static_cast<Scroll*>(static_cast<View*>(s));
+    sc->cw = w;
+    sc->ch = table ? y : y + rowH + 10;
+}
+void* vc_collView(void* s, SEL) {
+    VC* vc = static_cast<VC*>(s);
+    void* v = vc_view(s, nullptr);
+    if (v && collMap()[v].ds == nullptr) { collMap()[v].ds = s; collMap()[v].delegate = s; }
+    (void)vc;
+    return v;
+}
+
+// ---- UIImage (size only; nothing is drawn) and UIGraphics image contexts ----------------------
+struct Img { Class isa; double w, h; };
+Size gCtxSize{0, 0};
+void* img_self(void* s, SEL, ...) { return s; }
+Size img_size(void* s, SEL) { return {static_cast<Img*>(s)->w, static_cast<Img*>(s)->h}; }
+double img_scale(void*, SEL) { return 1.0; }
+void* img_nil(void*, SEL, void*) { return nullptr; }
+void* img_make(Size z) {
+    Img* i = static_cast<Img*>(allocInstance(lookUpClass("UIImage")));
+    i->w = z.w; i->h = z.h;
+    return autoreleaseObj(i);
+}
+extern "C" {
+void ilayer_UIGraphicsBegin(double w, double h) { gCtxSize = {w, h}; }
+void ilayer_UIGraphicsBeginOpts(double w, double h, int, double) { gCtxSize = {w, h}; }
+void* ilayer_UIGraphicsCtx() { static int dummy; return &dummy; }
+void* ilayer_UIGraphicsGetImage() { return img_make(gCtxSize); }
+void ilayer_UIGraphicsEnd() {}
+void* ilayer_UIImagePNG(void*) { return nullptr; }
+int ilayer_syncNoop(void*) { return 0; }
+}
+double kAffineIdentity[6] = {1, 0, 0, 1, 0, 0};
+Class gAppearance;
+void* app_proxy(void*, SEL) {
+    static void* p = nullptr;
+    if (!p) p = allocInstance(gAppearance);
+    return p;
+}
+void app_noop(void*, SEL) {}
+
 // UIBarButtonItem / UINavigationItem (shown in the navigation bar)
 struct BarItem { Class isa; void* title; void* custom; void* target; SEL action; int32_t enabled, pad; };
 struct NavItem { Class isa; void* title; void* left; void* right; void* titleView; };
@@ -2200,9 +2320,45 @@ void definePlaceholderViews() {
     addNativeMethod(gNavVC, "dealloc", P(nav_dealloc));
     for (const char* n : {"UITabBarController", "UITableViewController", "UICollectionViewController", "UISplitViewController", "UIPageViewController"})
         defineNativeClass(n, gVC, sizeof(VC));
-    for (const char* cn : {"UICollectionViewController", "UITableViewController"}) {
-        addNativeMethod(lookUpClass(cn), "collectionView", P(vc_view));
-        addNativeMethod(lookUpClass(cn), "tableView", P(vc_view));
+    {
+        gIdx = defineNativeClass("NSIndexPath", lookUpClass("NSObject"), sizeof(IdxPath));
+        addNativeClassMethod(gIdx, "indexPathForItem:inSection:", P(idx_collection));
+        addNativeMethod(gIdx, "item", P(idx_item));
+        addNativeMethod(gIdx, "section", P(idx_section));
+        addNativeMethod(gIdx, "row", P(idx_item));
+        Class img = defineNativeClass("UIImage", lookUpClass("NSObject"), sizeof(Img));
+        addNativeMethod(img, "size", P(img_size));
+        addNativeMethod(img, "scale", P(img_scale));
+        for (const char* n : {"resizableImageWithCapInsets:", "stretchableImageWithLeftCapWidth:topCapHeight:", "imageWithRenderingMode:", "imageWithAlignmentRectInsets:"})
+            addNativeMethod(img, n, P(img_self));
+        addNativeClassMethod(img, "imageNamed:", P(img_nil));
+        gAppearance = defineNativeClass("_UIAppearanceProxy", lookUpClass("NSObject"), sizeof(void*));
+        addNativeClassMethod(gView, "appearance", P(app_proxy));
+        for (const char* n : {"setTintColor:", "setBackgroundColor:", "setTextColor:", "setFont:", "setTitleColor:forState:", "setTitleTextAttributes:forState:", "setBackgroundImage:forState:"})
+            addNativeMethod(gAppearance, n, P(view_noopArg));
+        for (const char* cn : {"UICollectionView", "UITableView"}) {
+            Class k = lookUpClass(cn);
+            addNativeMethod(k, "setDataSource:", P(coll_setDS));
+            addNativeMethod(k, "dataSource", P(coll_ds));
+            addNativeMethod(k, "setDelegate:", P(coll_setDelegate));
+            addNativeMethod(k, "delegate", P(coll_delegate));
+            addNativeMethod(k, "reloadData", P(coll_reload));
+            addNativeMethod(k, "registerClass:forCellWithReuseIdentifier:", P(coll_registerClass));
+            addNativeMethod(k, "registerClass:forCellReuseIdentifier:", P(coll_registerClass));
+            addNativeMethod(k, "registerNib:forCellWithReuseIdentifier:", P(view_noop));
+            addNativeMethod(k, "dequeueReusableCellWithReuseIdentifier:forIndexPath:", P(coll_dequeue));
+            addNativeMethod(k, "dequeueReusableCellWithIdentifier:", P(table_dequeue));
+            addNativeMethod(k, "dequeueReusableCellWithIdentifier:forIndexPath:", P(table_dequeue2));
+        }
+        for (const char* cn : {"UICollectionViewController", "UITableViewController"}) {
+            addNativeMethod(lookUpClass(cn), "collectionView", P(vc_collView));
+            addNativeMethod(lookUpClass(cn), "tableView", P(vc_collView));
+        }
+        for (const char* n : {"setAutomaticallyAdjustsScrollViewInsets:", "setNeedsStatusBarAppearanceUpdate", "setEdgesForExtendedLayout:", "setExtendedLayoutIncludesOpaqueBars:"})
+            addNativeMethod(gVC, n, P(view_noopArg));
+        addNativeMethod(gButton, "setContentEdgeInsets:", P(view_noopArg));
+        addNativeMethod(gLayer, "setShadowPath:", P(view_noopArg));
+        addNativeMethod(gNavVC, "navigationBar", P(+[](void* s, SEL) { return static_cast<Nav*>(s)->bar; }));
     }
 
     {
@@ -2492,6 +2648,14 @@ void* uikitResolve(const std::string& s) {
     if (s == "_dispatch_time") return P(d_time);
     if (s == "_dispatch_after") return P(d_after);
     if (s == "_dispatch_once") return P(d_once);
+    if (s == "_UIGraphicsBeginImageContext") return P(ilayer_UIGraphicsBegin);
+    if (s == "_UIGraphicsBeginImageContextWithOptions") return P(ilayer_UIGraphicsBeginOpts);
+    if (s == "_UIGraphicsGetCurrentContext") return P(ilayer_UIGraphicsCtx);
+    if (s == "_UIGraphicsGetImageFromCurrentImageContext") return P(ilayer_UIGraphicsGetImage);
+    if (s == "_UIGraphicsEndImageContext") return P(ilayer_UIGraphicsEnd);
+    if (s == "_UIImagePNGRepresentation" || s == "_UIImageJPEGRepresentation") return P(ilayer_UIImagePNG);
+    if (s == "_objc_sync_enter" || s == "_objc_sync_exit") return P(ilayer_syncNoop);
+    if (s == "_CGAffineTransformIdentity") return kAffineIdentity;
     if (s == "_CGRectMake") return P(cg_rectMake);
     if (s == "_CGPointMake") return P(cg_pointMake);
     if (s == "_CGSizeMake") return P(cg_sizeMake);
@@ -2526,6 +2690,7 @@ namespace ilayer::ui {
 using objc::detail::H;
 
 void hostReset() {
+    objc::detail::collMap().clear();
     // Views of an unloaded program are leaked on purpose: releasing them could call its code.
     objc::detail::gWindows.clear();
     objc::detail::gPendingViews.clear();
