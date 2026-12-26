@@ -59,6 +59,7 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
                 const std::string rel = ze.name.substr(appDir.size());
                 const bool wanted = rel == "Info.plist" || rel.find(".storyboardc/") != std::string::npos ||
                                     (rel.size() > 4 && rel.compare(rel.size() - 4, 4, ".nib") == 0) ||
+                                    rel == "Assets.car" ||
                                     (rel.size() > 4 && rel.compare(rel.size() - 4, 4, ".png") == 0 && rel.find('/') == std::string::npos &&
                                      ze.uncompressedSize <= (1u << 20));
                 if (!wanted || total > (96u << 20)) continue;

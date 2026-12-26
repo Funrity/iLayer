@@ -22,6 +22,7 @@
 #include "loader/run_archive.h"
 #include "loader/loader.h"
 #include "ui/png.h"
+#include "ui/car.h"
 #include "loader/runner.h"
 #include "loader/selftest.h"
 #include "loader/selftest_images.h"
@@ -528,6 +529,18 @@ void testWidgets() {
     CHECK(tsend<long>(seg, "selectedSegmentIndex") == 1);
 }
 
+
+void testCarRobust() {
+    ui::CarCatalog c;
+    std::vector<uint8_t> junk(4096);
+    for (size_t i = 0; i < junk.size(); ++i) junk[i] = static_cast<uint8_t>(i * 131 + 7);
+    CHECK(!c.load(junk.data(), junk.size()));
+    std::vector<uint8_t> hdr = {'B', 'O', 'M', 'S', 't', 'o', 'r', 'e'};
+    hdr.resize(64, 0xff);  // header claims offsets far outside the file
+    CHECK(!c.load(hdr.data(), hdr.size()));
+    CHECK(!c.load(hdr.data(), 5));
+}
+
 void testUIKitMore() {
     using namespace uitest;
     ui::hostReset();
@@ -864,6 +877,7 @@ int main() {
     testImages();
     testAutoLayout();
     testWidgets();
+    testCarRobust();
     testObjcRegistration();
     testSelfTest();
     testErrors();

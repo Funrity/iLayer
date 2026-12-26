@@ -17,6 +17,7 @@
 #include <map>
 #include <set>
 #include "png.h"
+#include "car.h"
 #include <mutex>
 #include <string>
 #include <vector>
@@ -77,6 +78,7 @@ struct View {
     void* layer;
     void* shadowColor;
     double shadowOpacity, shadowRadius, shadowDx, shadowDy;
+    int32_t shadowPath, pad4;
 };
 struct Layer { Class isa; View* owner; };
 struct Target { void* target; SEL action; uint64_t mask; };
@@ -125,6 +127,21 @@ void* imgMake(double w, double h, int64_t id, double scale) {
     i->w = w; i->h = h; i->id = id; i->scale = scale;
     return i;
 }
+// Assets.car of the app bundle (rebuilt when a different bundle is loaded).
+const ui::CarCatalog* carCatalog() {
+    static ui::CarCatalog cat;
+    static const void* key = nullptr;
+    static bool ok = false;
+    const auto* f = nib::bundleFile("Assets.car");
+    if (!f) { key = nullptr; ok = false; return nullptr; }
+    if (key != f->data()) {
+        key = f->data();
+        ok = cat.load(f->data(), f->size());
+        if (ok) nib::log("asset catalog: " + std::to_string(cat.imageCount()) + " images");
+        else nib::log("asset catalog: could not be read");
+    }
+    return ok ? &cat : nullptr;
+}
 // UIImage +imageNamed: from the app bundle (PNG only; @2x / @3x variants; asset catalogs are not read yet).
 void* uiImageNamed(const std::string& name0) {
     std::string name = name0;
@@ -150,6 +167,18 @@ void* uiImageNamed(const std::string& name0) {
         void* img = retainObj(imgMake(w, h, id, t.second));
         cache[name] = img;
         return img;
+    }
+    if (const ui::CarCatalog* car = carCatalog()) {
+        ui::DecodedImage di;
+        double sc = 1;
+        if (car->image(name, 2.0, di, sc)) {
+            const int64_t id = gNextImg++;
+            const double w = di.w / sc, h = di.h / sc;
+            imgStore()[id] = std::move(di);
+            void* img = retainObj(imgMake(w, h, id, sc));
+            cache[name] = img;
+            return img;
+        }
     }
     cache[name] = nullptr;
     return nullptr;
@@ -584,6 +613,7 @@ void layer_setShadowOpacity(void* l, SEL, float o) { if (View* v = static_cast<L
 void layer_setShadowRadius(void* l, SEL, double r) { if (View* v = static_cast<Layer*>(l)->owner) v->shadowRadius = r; }
 void layer_setShadowOffset(void* l, SEL, Size z) { if (View* v = static_cast<Layer*>(l)->owner) { v->shadowDx = z.w; v->shadowDy = z.h; } }
 float layer_shadowOpacity(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<float>(static_cast<Layer*>(l)->owner->shadowOpacity) : 0.f; }
+void layer_setShadowPath(void* l, SEL, void*) { if (View* v = static_cast<Layer*>(l)->owner) v->shadowPath = 1; }
 void layer_setBg(void* l, SEL, void* c) { if (View* v = static_cast<Layer*>(l)->owner) setObj(&v->bg, c); }
 void* layer_bg(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<Layer*>(l)->owner->bg : nullptr; }
 void layer_setOpacity(void* l, SEL, float o) { if (View* v = static_cast<Layer*>(l)->owner) v->alpha = o; }
@@ -1436,7 +1466,8 @@ void renderView(DL& dl, View* v, double ox, double oy, double a) {
     if (v->hidden || v->alpha < 0.01) return;
     a *= v->alpha;
     const double x = ox + v->frame.x, y = oy + v->frame.y, w = v->frame.w, h = v->frame.h;
-    if (v->shadowOpacity > 0 && w > 0 && h > 0) {
+    // like Core Animation, a shadow follows the layer's contents: without a background (or an explicit path) there is none
+    if (v->shadowOpacity > 0 && w > 0 && h > 0 && (v->shadowPath || (v->bg && (argbOf(v->bg, 1) >> 24) != 0))) {
         const uint32_t sc = v->shadowColor ? argbOf(v->shadowColor, a * v->shadowOpacity)
                                            : (static_cast<uint32_t>(std::min(1.0, a * v->shadowOpacity) * 255.0) << 24);
         if ((sc >> 24) != 0) {
@@ -2912,7 +2943,7 @@ void definePlaceholderViews() {
         for (const char* n : {"setAutomaticallyAdjustsScrollViewInsets:", "setNeedsStatusBarAppearanceUpdate", "setEdgesForExtendedLayout:", "setExtendedLayoutIncludesOpaqueBars:"})
             addNativeMethod(gVC, n, P(view_noopArg));
         addNativeMethod(gButton, "setContentEdgeInsets:", P(view_noopArg));
-        addNativeMethod(gLayer, "setShadowPath:", P(view_noopArg));
+        addNativeMethod(gLayer, "setShadowPath:", P(layer_setShadowPath));
         addNativeMethod(gNavVC, "navigationBar", P(+[](void* s, SEL) { return static_cast<Nav*>(s)->bar; }));
     }
 
