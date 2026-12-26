@@ -58,8 +58,10 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
                 if (ze.name.compare(0, appDir.size(), appDir) != 0 || ze.uncompressedSize > (8u << 20)) continue;
                 const std::string rel = ze.name.substr(appDir.size());
                 const bool wanted = rel == "Info.plist" || rel.find(".storyboardc/") != std::string::npos ||
-                                    (rel.size() > 4 && rel.compare(rel.size() - 4, 4, ".nib") == 0);
-                if (!wanted || total > (48u << 20)) continue;
+                                    (rel.size() > 4 && rel.compare(rel.size() - 4, 4, ".nib") == 0) ||
+                                    (rel.size() > 4 && rel.compare(rel.size() - 4, 4, ".png") == 0 && rel.find('/') == std::string::npos &&
+                                     ze.uncompressedSize <= (1u << 20));
+                if (!wanted || total > (96u << 20)) continue;
                 std::vector<uint8_t> data;
                 std::string e2;
                 if (zip->readAll(ze, data, 8u << 20, &e2)) {

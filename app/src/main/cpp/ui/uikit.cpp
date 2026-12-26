@@ -15,6 +15,8 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
+#include "png.h"
 #include <mutex>
 #include <string>
 #include <vector>
@@ -73,6 +75,8 @@ struct View {
     double radius, borderW;
     void* borderColor;
     void* layer;
+    void* shadowColor;
+    double shadowOpacity, shadowRadius, shadowDx, shadowDy;
 };
 struct Layer { Class isa; View* owner; };
 struct Target { void* target; SEL action; uint64_t mask; };
@@ -86,6 +90,8 @@ struct Button : Control {
     void* colors[2];
     void* label;  // UILabel used for drawing and exposed as titleLabel
     int64_t type;
+    void* images[2];
+    void* bgImages[2];
 };
 struct Label : View {
     void* text;
@@ -105,6 +111,51 @@ struct AlertAction { Class isa; void* title; void* handler; int64_t style; };
 struct Alert : VC { void* message; void* actions; int64_t style; };
 struct App { Class isa; void* delegate; Window* keyWindow; };
 struct Touch { Class isa; double x, y; View* view; int64_t phase; };
+struct Cons { Class isa; View* first; View* second; int64_t a1, a2, rel; double mult, constant, priority; int32_t active, pad; };
+Class gConsCls;
+void* cons_make(void*, SEL, void* first, long a1, long rel, void* second, long a2, double mult, double constant);
+void cons_attach(Cons* c, View* container);
+struct Img { Class isa; double w, h; int64_t id; double scale; };
+struct ImageView : View { void* image; int64_t mode; };
+std::map<int64_t, ui::DecodedImage>& imgStore() { static std::map<int64_t, ui::DecodedImage> m; return m; }
+int64_t gNextImg = 1;
+std::map<std::string, void*>& imgCache() { static std::map<std::string, void*> m; return m; }
+void* imgMake(double w, double h, int64_t id, double scale) {
+    Img* i = static_cast<Img*>(allocInstance(lookUpClass("UIImage")));
+    i->w = w; i->h = h; i->id = id; i->scale = scale;
+    return i;
+}
+// UIImage +imageNamed: from the app bundle (PNG only; @2x / @3x variants; asset catalogs are not read yet).
+void* uiImageNamed(const std::string& name0) {
+    std::string name = name0;
+    if (name.empty()) return nullptr;
+    auto& cache = imgCache();
+    if (auto it = cache.find(name); it != cache.end()) return it->second;
+    std::string base = name, ext = ".png";
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0) base = name.substr(0, name.size() - 4);
+    std::vector<std::pair<std::string, double>> tries;
+    for (const char* dev : {"", "~iphone"}) {
+        tries.push_back({base + "@2x" + dev + ext, 2.0});
+        tries.push_back({base + "@3x" + dev + ext, 3.0});
+        tries.push_back({base + dev + ext, 1.0});
+    }
+    for (const auto& t : tries) {
+        const auto* f = nib::bundleFile(t.first);
+        if (!f) continue;
+        ui::DecodedImage di;
+        if (!ui::decodePng(f->data(), f->size(), di)) continue;
+        const int64_t id = gNextImg++;
+        const double w = di.w / t.second, h = di.h / t.second;
+        imgStore()[id] = std::move(di);
+        void* img = retainObj(imgMake(w, h, id, t.second));
+        cache[name] = img;
+        return img;
+    }
+    cache[name] = nullptr;
+    return nullptr;
+}
+struct Widget : Control { double value, minV, maxV; int64_t sel; int32_t on, pad3; void* items; };
+Class gSlider, gSwitch, gSeg, gProgress;
 struct Timer { Class isa; double interval; void* target; SEL sel; void* userInfo; void* block; int32_t repeats, valid; };
 
 Class gBarItem, gNavItem, gScrollV, gImageView, gGesture, gTapGesture, gNavVC, gAlertVC, gAlertAction, gColor, gFont, gView, gLabel, gControl, gButton, gWindow, gVC, gApp, gScreen, gTouch, gEvent, gLayer, gTimer, gDevice;
@@ -259,6 +310,8 @@ void markLayout(View* v) { v->needsLayout = 1; }
 
 void applyDefaults(View* v) {
     v->alpha = 1;
+    v->shadowRadius = 3;
+    v->shadowDy = -3;
     v->interaction = 1;
     v->needsLayout = 1;
     Class c = v->isa;
@@ -526,6 +579,14 @@ void layer_setBorderColor(void* l, SEL, void* c) { if (View* v = static_cast<Lay
 int layer_masks(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<Layer*>(l)->owner->clips : 0; }
 void layer_setMasks(void* l, SEL, uint32_t m) { if (View* v = static_cast<Layer*>(l)->owner) v->clips = B(m); }
 void layer_noop(void*, SEL, void*) {}
+void layer_setShadowColor(void* l, SEL, void* c) { if (View* v = static_cast<Layer*>(l)->owner) setObj(&v->shadowColor, c); }
+void layer_setShadowOpacity(void* l, SEL, float o) { if (View* v = static_cast<Layer*>(l)->owner) v->shadowOpacity = o; }
+void layer_setShadowRadius(void* l, SEL, double r) { if (View* v = static_cast<Layer*>(l)->owner) v->shadowRadius = r; }
+void layer_setShadowOffset(void* l, SEL, Size z) { if (View* v = static_cast<Layer*>(l)->owner) { v->shadowDx = z.w; v->shadowDy = z.h; } }
+float layer_shadowOpacity(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<float>(static_cast<Layer*>(l)->owner->shadowOpacity) : 0.f; }
+void layer_setBg(void* l, SEL, void* c) { if (View* v = static_cast<Layer*>(l)->owner) setObj(&v->bg, c); }
+void* layer_bg(void* l, SEL) { return static_cast<Layer*>(l)->owner ? static_cast<Layer*>(l)->owner->bg : nullptr; }
+void layer_setOpacity(void* l, SEL, float o) { if (View* v = static_cast<Layer*>(l)->owner) v->alpha = o; }
 }  // extern "C"
 
 // --------------------------------------------------------------------- UILabel --
@@ -705,10 +766,11 @@ struct NibBuild {
     std::vector<char> done;
     std::string name;
     int depth = 0;
-    int views = 0, failedClasses = 0;
+    int views = 0, failedClasses = 0, constraints = 0;
     std::map<std::string, int> unknown;
 };
 
+void* nibBuild(NibBuild& b, uint32_t idx);
 bool nibNumbers(const std::string& d, size_t count, double* out) {
     if (d.size() < 1) return false;
     const size_t n = d.size() - 1;
@@ -830,6 +892,57 @@ void nibApplyView(NibBuild& b, void* obj, const nib::Object& o) {
             if (void* s = nibString(b, t)) send(obj, "setTitle:forState:", s, static_cast<uint64_t>(0));
         if (const auto* sc = nibFindDeep(b, o, "UITitleColor"))
             if (void* c = nibColorRef(b, sc)) send(obj, "setTitleColor:forState:", c, static_cast<uint64_t>(0));
+    }
+    if (gSlider && isKindOf(obj, gSlider)) {
+        if (const auto* v = o.find("UIMinValue")) send(obj, "setMinimumValue:", static_cast<float>(nibNumber(*v)));
+        if (const auto* v = o.find("UIMaxValue")) send(obj, "setMaximumValue:", static_cast<float>(nibNumber(*v)));
+        if (const auto* v = o.find("UIValue")) send(obj, "setValue:", static_cast<float>(nibNumber(*v)));
+    }
+    if (gSwitch && isKindOf(obj, gSwitch))
+        if (const auto* v = o.find("UIOn")) send(obj, "setOn:", static_cast<int>(v->type == 4 || (v->type != 5 && v->i != 0)));
+    if (gProgress && isKindOf(obj, gProgress))
+        if (const auto* v = o.find("UIProgress")) send(obj, "setProgress:", static_cast<float>(nibNumber(*v)));
+    if (gSeg && isKindOf(obj, gSeg)) {
+        unsigned long at = 0;
+        for (uint32_t si : nibList(b, o.find("UISegments"))) {
+            if (si >= b.ar.objects.size()) continue;
+            void* t = nibString(b, b.ar.objects[si].find("UISegmentInfo"));
+            send(obj, "insertSegmentWithTitle:atIndex:animated:", t ? t : nsStringMake(""), at++, 0);
+        }
+        if (const auto* v = o.find("UISelectedSegmentIndex")) send(obj, "setSelectedSegmentIndex:", static_cast<long>(v->i));
+    }
+    // Auto Layout constraints stored in the nib (keys as written by ibtool; unknown layouts simply stay as drawn)
+    if (isKindOf(obj, gView))
+        for (uint32_t ci : nibList(b, o.find("UIConstraints"))) {
+            if (ci >= b.ar.objects.size()) continue;
+            const nib::Object& co = b.ar.objects[ci];
+            if (co.cls != "NSLayoutConstraint") continue;
+            auto item = [&](const char* key) -> void* {
+                const auto* v = co.find(key);
+                return (v && v->type == 10) ? nibBuild(b, v->ref) : nullptr;
+            };
+            auto num = [&](const char* key, double dflt) { const auto* v = co.find(key); return v ? nibNumber(*v) : dflt; };
+            void* first = item("NSFirstItem");
+            void* second = item("NSSecondItem");
+            if (!first || !isKindOf(first, gView)) continue;
+            void* c = cons_make(nullptr, nullptr, first, static_cast<long>(num("NSFirstAttribute", 0)), static_cast<long>(num("NSRelation", 0)),
+                                second, static_cast<long>(num("NSSecondAttribute", 0)), num("NSMultiplier", 1), num("NSConstant", 0));
+            if (const auto* p = co.find("NSPriority")) static_cast<Cons*>(c)->priority = nibNumber(*p);
+            cons_attach(static_cast<Cons*>(c), V(obj));
+            b.constraints++;
+        }
+    auto nibImage = [&](const nib::Value* v) -> void* {
+        if (!v || v->type != 10 || v->ref >= b.ar.objects.size()) return nullptr;
+        const std::string rn = nibStr(b, b.ar.objects[v->ref].find("UIResourceName"));
+        return rn.empty() ? nullptr : uiImageNamed(rn);
+    };
+    if (gImageView && isKindOf(obj, gImageView)) {
+        if (void* im = nibImage(o.find("UIImage"))) send(obj, "setImage:", im);
+        if (const auto* m = o.find("UIContentMode")) send(obj, "setContentMode:", static_cast<int64_t>(m->i));
+    }
+    if (isKindOf(obj, gButton)) {
+        if (void* im = nibImage(nibFindDeep(b, o, "UIImage"))) send(obj, "setImage:forState:", im, static_cast<uint64_t>(0));
+        if (void* im = nibImage(nibFindDeep(b, o, "UIBackgroundImage"))) send(obj, "setBackgroundImage:forState:", im, static_cast<uint64_t>(0));
     }
     if (isKindOf(obj, gScrollV))
         if (const auto* cs = o.find("UIContentSize")) {
@@ -1106,6 +1219,7 @@ void* nibLoadControllerNib(const std::string& sb, const std::string& nibName, co
                 }
             }
     }
+    if (b.constraints) nib::log("  auto layout: " + std::to_string(b.constraints) + " constraints");
     nib::log("  built " + std::to_string(b.views) + " views, " + std::to_string(b.failedClasses) + " objects of unknown classes");
     for (const auto& kv : b.unknown) nib::log("  unknown class in nib: " + kv.first);
     return vc;
@@ -1279,15 +1393,57 @@ long touch_tapCount(void*, SEL) { return 1; }
 
 struct DL {
     std::vector<uint8_t> b;
+    std::set<int64_t> sent;
     void u8(uint8_t v) { b.push_back(v); }
     void u32(uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i))); }
     void f32(double d) { float f = static_cast<float>(d); uint32_t v; std::memcpy(&v, &f, 4); u32(v); }
 };
 
+// Draws `img` into the frame (x, y, w, h) with a UIViewContentMode.
+void emitImage(DL& dl, void* imgObj, double x, double y, double w, double h, int64_t mode, double a) {
+    if (!imgObj) return;
+    const Img* img = static_cast<Img*>(imgObj);
+    auto it = imgStore().find(img->id);
+    if (it == imgStore().end() || w <= 0 || h <= 0 || img->w <= 0 || img->h <= 0) return;
+    if (!dl.sent.count(img->id)) {
+        dl.sent.insert(img->id);
+        const ui::DecodedImage& di = it->second;
+        dl.u8(6); dl.u32(static_cast<uint32_t>(img->id)); dl.u32(static_cast<uint32_t>(di.w)); dl.u32(static_cast<uint32_t>(di.h));
+        for (uint32_t px : di.argb) dl.u32(px);
+    }
+    double dx = x, dy = y, dw = w, dh = h;
+    bool clip = false;
+    if (mode == 1 || mode == 2) {  // aspect fit / fill
+        const double k = mode == 1 ? std::min(w / img->w, h / img->h) : std::max(w / img->w, h / img->h);
+        dw = img->w * k; dh = img->h * k;
+        dx = x + (w - dw) / 2; dy = y + (h - dh) / 2;
+        clip = mode == 2;
+    } else if (mode >= 4) {  // centre / edges: natural size
+        dw = img->w; dh = img->h;
+        dx = x + (w - dw) / 2; dy = y + (h - dh) / 2;
+        if (mode == 5 || mode == 8 || mode == 9) dy = y;
+        if (mode == 6 || mode == 10 || mode == 11) dy = y + h - dh;
+        if (mode == 7 || mode == 8 || mode == 10) dx = x;
+        if (mode == 9 || mode == 11 || mode == 12) dx = x + w - dw;
+        clip = true;
+    }
+    if (clip) { dl.u8(4); dl.f32(x); dl.f32(y); dl.f32(w); dl.f32(h); dl.f32(0); }
+    dl.u8(7); dl.f32(dx); dl.f32(dy); dl.f32(dw); dl.f32(dh); dl.f32(a); dl.u32(static_cast<uint32_t>(img->id));
+    if (clip) dl.u8(5);
+}
+
 void renderView(DL& dl, View* v, double ox, double oy, double a) {
     if (v->hidden || v->alpha < 0.01) return;
     a *= v->alpha;
     const double x = ox + v->frame.x, y = oy + v->frame.y, w = v->frame.w, h = v->frame.h;
+    if (v->shadowOpacity > 0 && w > 0 && h > 0) {
+        const uint32_t sc = v->shadowColor ? argbOf(v->shadowColor, a * v->shadowOpacity)
+                                           : (static_cast<uint32_t>(std::min(1.0, a * v->shadowOpacity) * 255.0) << 24);
+        if ((sc >> 24) != 0) {
+            dl.u8(8); dl.f32(x); dl.f32(y); dl.f32(w); dl.f32(h); dl.f32(v->radius);
+            dl.f32(v->shadowRadius); dl.f32(v->shadowDx); dl.f32(v->shadowDy); dl.u32(sc);
+        }
+    }
     if (v->bg) {
         if (const uint32_t c = argbOf(v->bg, a); (c >> 24) != 0) {
             dl.u8(1); dl.f32(x); dl.f32(y); dl.f32(w); dl.f32(h); dl.f32(v->radius); dl.u32(c);
@@ -1307,10 +1463,85 @@ void renderView(DL& dl, View* v, double ox, double oy, double a) {
         dl.u32(static_cast<uint32_t>(s.size()));
         dl.b.insert(dl.b.end(), s.begin(), s.end());
     };
+    if (gSlider && (isKindOf(v, gSlider) || isKindOf(v, gSwitch) || isKindOf(v, gSeg) || isKindOf(v, gProgress))) {
+        Widget* wd = static_cast<Widget*>(v);
+        auto pack = [&](double r, double g, double b, double al) {
+            auto q = [](double c) { return static_cast<uint32_t>(std::lround(std::min(1.0, std::max(0.0, c)) * 255.0)); };
+            return (q(al * a) << 24) | (q(r) << 16) | (q(g) << 8) | q(b);
+        };
+        auto fill = [&](double fx, double fy, double fw, double fh, double rad, uint32_t c) {
+            dl.u8(1); dl.f32(fx); dl.f32(fy); dl.f32(fw); dl.f32(fh); dl.f32(rad); dl.u32(c);
+        };
+        auto stroke = [&](double fx, double fy, double fw, double fh, double rad, double lw, uint32_t c) {
+            dl.u8(2); dl.f32(fx); dl.f32(fy); dl.f32(fw); dl.f32(fh); dl.f32(rad); dl.f32(lw); dl.u32(c);
+        };
+        auto shadow = [&](double fx, double fy, double fw, double fh, double rad) {
+            dl.u8(8); dl.f32(fx); dl.f32(fy); dl.f32(fw); dl.f32(fh); dl.f32(rad); dl.f32(3); dl.f32(0); dl.f32(2); dl.u32(pack(0, 0, 0, 0.25));
+        };
+        const double dim = wd->enabled ? 1.0 : 0.4;
+        a *= dim;
+        void* tint = nullptr;
+        (void)tint;
+        if (isKindOf(v, gSlider)) {
+            const double span = std::max(1e-9, wd->maxV - wd->minV);
+            const double f = std::min(1.0, std::max(0.0, (wd->value - wd->minV) / span));
+            const double tx = x + 14 + f * std::max(0.0, w - 28);
+            const double cy = y + h / 2;
+            fill(x + 14, cy - 1.5, std::max(0.0, w - 28), 3, 1.5, pack(0.78, 0.78, 0.8, 1));
+            fill(x + 14, cy - 1.5, std::max(0.0, tx - x - 14), 3, 1.5, pack(0, 0.478, 1, 1));
+            shadow(tx - 14, cy - 14, 28, 28, 14);
+            fill(tx - 14, cy - 14, 28, 28, 14, pack(1, 1, 1, 1));
+            stroke(tx - 14, cy - 14, 28, 28, 14, 0.5, pack(0, 0, 0, 0.12));
+        } else if (isKindOf(v, gSwitch)) {
+            const double sw = 51, sh = 31;
+            const double sx = x + (w - sw) / 2, sy = y + (h - sh) / 2;
+            fill(sx, sy, sw, sh, sh / 2, wd->on ? pack(0.2, 0.78, 0.35, 1) : pack(0.92, 0.92, 0.93, 1));
+            if (!wd->on) stroke(sx, sy, sw, sh, sh / 2, 1, pack(0, 0, 0, 0.1));
+            const double kx = wd->on ? sx + sw - 29 : sx + 2;
+            shadow(kx, sy + 2, 27, 27, 13.5);
+            fill(kx, sy + 2, 27, 27, 13.5, pack(1, 1, 1, 1));
+        } else if (isKindOf(v, gProgress)) {
+            const double span = std::max(1e-9, wd->maxV - wd->minV);
+            const double f = std::min(1.0, std::max(0.0, (wd->value - wd->minV) / span));
+            fill(x, y + h / 2 - 1, w, 2, 1, pack(0.82, 0.82, 0.84, 1));
+            fill(x, y + h / 2 - 1, w * f, 2, 1, pack(0, 0.478, 1, 1));
+        } else {
+            const int64_t n = wd->items ? static_cast<int64_t>(send<unsigned long>(wd->items, "count")) : 0;
+            const double bh = std::min(29.0, h), by = y + (h - bh) / 2;
+            stroke(x + 0.5, by + 0.5, w - 1, bh - 1, 5, 1, pack(0, 0.478, 1, 1));
+            for (int64_t i = 0; i < n; ++i) {
+                const double sx = x + w * static_cast<double>(i) / static_cast<double>(n), sw2 = w / static_cast<double>(n);
+                const bool on = i == wd->sel;
+                if (on) fill(sx, by, sw2, bh, 5, pack(0, 0.478, 1, 1));
+                else if (i > 0) fill(sx, by, 1, bh, 0, pack(0, 0.478, 1, 1));
+                const std::string t = nsStringValue(send<void*>(wd->items, "objectAtIndex:", static_cast<unsigned long>(i)));
+                if (t.empty()) continue;
+                dl.u8(3); dl.f32(sx + 2); dl.f32(by); dl.f32(sw2 - 4); dl.f32(bh); dl.f32(13);
+                dl.u32(on ? pack(1, 1, 1, 1) : pack(0, 0.478, 1, 1));
+                dl.u8(0); dl.u8(1); dl.u8(1); dl.u8(0);
+                dl.u32(static_cast<uint32_t>(t.size()));
+                dl.b.insert(dl.b.end(), t.begin(), t.end());
+            }
+        }
+        a /= dim;
+    }
+    if (gImageView && isKindOf(v, gImageView)) {
+        ImageView* iv = static_cast<ImageView*>(v);
+        emitImage(dl, iv->image, x, y, w, h, iv->mode, a);
+    }
     if (isKindOf(v, gButton)) {
         Button* b = static_cast<Button*>(v);
         Label* l = static_cast<Label*>(b->label);
         const bool hi = b->highlighted;
+        void* bgImg = (hi && b->bgImages[1]) ? b->bgImages[1] : b->bgImages[0];
+        void* fgImg = (hi && b->images[1]) ? b->images[1] : b->images[0];
+        if (bgImg) emitImage(dl, bgImg, x, y, w, h, 0, a * (b->enabled ? 1.0 : 0.4));
+        if (fgImg) {
+            const Img* im = static_cast<Img*>(fgImg);
+            const bool hasTitle = b->titles[0] && !nsStringValue(b->titles[0]).empty();
+            const double ix = hasTitle ? x + 6 : x + (w - im->w) / 2;
+            emitImage(dl, fgImg, ix, y + (h - im->h) / 2, im->w, im->h, 0, a * (b->enabled ? 1.0 : 0.4));
+        }
         void* title = (hi && b->titles[1]) ? b->titles[1] : b->titles[0];
         void* color = (hi && b->colors[1]) ? b->colors[1] : b->colors[0];
         text(l, title, color, x, y, w, h, (hi && !b->colors[1]) ? 0.4 : (b->enabled ? 1.0 : 0.4));
@@ -1324,11 +1555,160 @@ void renderView(DL& dl, View* v, double ox, double oy, double a) {
     if (clip) dl.u8(5);
 }
 
+// ---- Auto Layout: NSLayoutConstraint objects solved per container (equalities between edges / sizes) ------
+// Attributes: 1 left 2 right 3 top 4 bottom 5 leading 6 trailing 7 width 8 height 9 centerX 10 centerY.
+std::map<View*, std::vector<Cons*>>& consMap() { static std::map<View*, std::vector<Cons*>> m; return m; }
+void* cons_make(void*, SEL, void* first, long a1, long rel, void* second, long a2, double mult, double constant) {
+    Cons* c = static_cast<Cons*>(allocInstance(gConsCls));
+    c->first = static_cast<View*>(first); c->second = static_cast<View*>(second);
+    c->a1 = a1; c->a2 = a2; c->rel = rel; c->mult = mult; c->constant = constant; c->priority = 1000;
+    return autoreleaseObj(c);
+}
+void cons_attach(Cons* c, View* container) {
+    if (!container || !c) return;
+    auto& v = consMap()[container];
+    for (Cons* x : v) if (x == c) return;
+    retainObj(c);
+    v.push_back(c);
+    markLayout(container);
+}
+View* cons_container(Cons* c) {
+    if (c->second && c->second != c->first) {
+        if (c->first->superview == c->second) return c->second;
+        if (c->second->superview == c->first->superview) return c->first->superview;
+        if (c->second->superview == c->first) return c->first;
+    }
+    return c->first ? c->first->superview : nullptr;
+}
+void view_addConstraint(void* s, SEL, void* c) { cons_attach(static_cast<Cons*>(c), V(s)); }
+void view_addConstraints(void* s, SEL, void* arr) {
+    if (!arr) return;
+    const unsigned long n = send<unsigned long>(arr, "count");
+    for (unsigned long i = 0; i < n; ++i) cons_attach(static_cast<Cons*>(send<void*>(arr, "objectAtIndex:", i)), V(s));
+}
+void view_removeConstraint(void* s, SEL, void* c) {
+    auto& v = consMap()[V(s)];
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[i] == c) { v.erase(v.begin() + static_cast<long>(i)); releaseObj(c); break; }
+    markLayout(V(s));
+}
+void* view_constraints(void* s, SEL) {
+    std::vector<void*> items;
+    for (Cons* c : consMap()[V(s)]) items.push_back(c);
+    return nsArrayMake(items);
+}
+void cons_setActive(void* s, SEL, int on) {
+    Cons* c = static_cast<Cons*>(s);
+    c->active = on;
+    if (on) cons_attach(c, cons_container(c));
+}
+int cons_isActive(void* s, SEL) { return static_cast<Cons*>(s)->active; }
+void cons_activate(void* cls, SEL, void* arr) {
+    if (!arr) return;
+    const unsigned long n = send<unsigned long>(arr, "count");
+    for (unsigned long i = 0; i < n; ++i) cons_setActive(send<void*>(arr, "objectAtIndex:", i), nullptr, 1);
+}
+double cons_constant(void* s, SEL) { return static_cast<Cons*>(s)->constant; }
+void cons_setConstant(void* s, SEL, double c) {
+    Cons* k = static_cast<Cons*>(s);
+    k->constant = c;
+    if (View* cont = cons_container(k)) markLayout(cont);
+}
+void cons_setPriority(void* s, SEL, float p) { static_cast<Cons*>(s)->priority = p; }
+float cons_priority(void* s, SEL) { return static_cast<float>(static_cast<Cons*>(s)->priority); }
+
+// value of attribute `a` of `v` seen from `container` (container-relative coordinates); false if not computable
+bool attrValue(View* container, View* v, int64_t a, double& out) {
+    if (v == container) {
+        const double W = container->frame.w, H = container->frame.h;
+        switch (a) {
+            case 1: case 5: out = 0; return true;
+            case 2: case 6: out = W; return true;
+            case 3: out = 0; return true;
+            case 4: out = H; return true;
+            case 7: out = W; return true;
+            case 8: out = H; return true;
+            case 9: out = W / 2; return true;
+            case 10: out = H / 2; return true;
+        }
+        return false;
+    }
+    if (v->superview != container) return false;
+    const Rect& f = v->frame;
+    switch (a) {
+        case 1: case 5: out = f.x; return true;
+        case 2: case 6: out = f.x + f.w; return true;
+        case 3: out = f.y; return true;
+        case 4: out = f.y + f.h; return true;
+        case 7: out = f.w; return true;
+        case 8: out = f.h; return true;
+        case 9: out = f.x + f.w / 2; return true;
+        case 10: out = f.y + f.h / 2; return true;
+    }
+    return false;
+}
+
+void solveConstraints(View* container) {
+    auto it = consMap().find(container);
+    if (it == consMap().end() || it->second.empty()) return;
+    const auto& list = it->second;
+    std::set<View*> kids;
+    for (Cons* c : list)
+        if (c->first && c->first->superview == container) kids.insert(c->first);
+    for (View* k : kids) k->autoresize = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        for (View* k : kids) {
+            // terms resolved for each axis: left/right/size/centre
+            bool hasL[2] = {false, false}, hasR[2] = {false, false}, hasS[2] = {false, false}, hasC[2] = {false, false};
+            double L[2] = {0, 0}, R[2] = {0, 0}, S[2] = {0, 0}, C[2] = {0, 0};
+            for (Cons* c : list) {
+                if (c->first != k || c->priority < 500) continue;
+                const int axis = (c->a1 == 3 || c->a1 == 4 || c->a1 == 8 || c->a1 == 10) ? 1 : 0;
+                double base = 0;
+                if (c->second) {
+                    if (!attrValue(container, c->second, c->a2, base)) continue;
+                }
+                const double val = (c->second ? base * c->mult : 0) + c->constant;
+                switch (c->a1) {
+                    case 1: case 5: case 3: hasL[axis] = true; L[axis] = val; break;
+                    case 2: case 6: case 4: hasR[axis] = true; R[axis] = val; break;
+                    case 7: case 8: hasS[axis] = true; S[axis] = c->second ? val : c->constant; break;
+                    case 9: case 10: hasC[axis] = true; C[axis] = val; break;
+                }
+            }
+            Rect f = k->frame;
+            // intrinsic size for controls without an explicit size
+            Size intr{f.w, f.h};
+            if ((!hasS[0] || !hasS[1]) && (isKindOf(k, gLabel) || isKindOf(k, gButton)) && responds(k, "sizeThatFits:"))
+                intr = send<Size>(k, "sizeThatFits:", Size{1e6, 1e6});
+            for (int axis = 0; axis < 2; ++axis) {
+                double pos = axis ? f.y : f.x, len = axis ? f.h : f.w;
+                if (!hasS[axis] && !(hasL[axis] && hasR[axis]) && !(hasC[axis] && (hasL[axis] || hasR[axis])))
+                    if (isKindOf(k, gLabel) || isKindOf(k, gButton)) len = axis ? intr.h : intr.w;
+                if (hasL[axis] && hasR[axis]) { pos = L[axis]; len = R[axis] - L[axis]; }
+                else if (hasL[axis] && hasS[axis]) { pos = L[axis]; len = S[axis]; }
+                else if (hasR[axis] && hasS[axis]) { len = S[axis]; pos = R[axis] - len; }
+                else if (hasC[axis] && hasS[axis]) { len = S[axis]; pos = C[axis] - len / 2; }
+                else if (hasC[axis] && hasL[axis]) { len = 2 * (C[axis] - L[axis]); pos = L[axis]; }
+                else if (hasC[axis] && hasR[axis]) { len = 2 * (R[axis] - C[axis]); pos = C[axis] - len / 2; }
+                else if (hasL[axis]) pos = L[axis];
+                else if (hasR[axis]) pos = R[axis] - len;
+                else if (hasC[axis]) pos = C[axis] - len / 2;
+                else if (hasS[axis]) len = S[axis];
+                if (len < 0) len = 0;
+                if (axis) { f.y = pos; f.h = len; } else { f.x = pos; f.w = len; }
+            }
+            if (f.x != k->frame.x || f.y != k->frame.y || f.w != k->frame.w || f.h != k->frame.h) setFrameInternal(k, f);
+        }
+    }
+}
+
 void layoutTree(View* v, int depth = 0) {
     if (depth > 200) return;
     if (v->needsLayout) {
         v->needsLayout = 0;
         retainObj(v);
+        solveConstraints(v);
         send(v, "layoutSubviews");
         releaseObj(v);
     }
@@ -1620,7 +2000,29 @@ void scroll_setContentSize(void* s, SEL, Size z) { static_cast<Scroll*>(s)->cw =
 Point scroll_offset(void* s, SEL) { return {V(s)->bx, V(s)->by}; }
 void scroll_setOffset(void* s, SEL, Point p) { V(s)->bx = p.x; V(s)->by = p.y; }
 void scroll_setOffsetAnimated(void* s, SEL, Point p, uint32_t) { V(s)->bx = p.x; V(s)->by = p.y; }
-void* view_initWithImage(void* s, SEL, void*) { applyDefaults(V(s)); return s; }
+void* view_initWithImage(void* s, SEL, void* img) {
+    applyDefaults(V(s));
+    ImageView* iv = static_cast<ImageView*>(s);
+    setObj(&iv->image, img);
+    if (img) V(s)->frame = {0, 0, static_cast<Img*>(img)->w, static_cast<Img*>(img)->h};
+    return s;
+}
+void iv_setImage(void* s, SEL, void* img) { setObj(&static_cast<ImageView*>(s)->image, img); }
+void* iv_image(void* s, SEL) { return static_cast<ImageView*>(s)->image; }
+void iv_setMode(void* s, SEL, long m) { static_cast<ImageView*>(s)->mode = m; }
+long iv_mode(void* s, SEL) { return static_cast<ImageView*>(s)->mode; }
+void btn_setImage(void* s, SEL, void* img, unsigned long st) {
+    const int i = stateSlot(st);
+    if (i >= 0) setObj(&static_cast<Button*>(s)->images[i], img);
+}
+void btn_setBgImage(void* s, SEL, void* img, unsigned long st) {
+    const int i = stateSlot(st);
+    if (i >= 0) setObj(&static_cast<Button*>(s)->bgImages[i], img);
+}
+void* btn_imageFor(void* s, SEL, unsigned long st) {
+    const int i = stateSlot(st);
+    return i >= 0 ? static_cast<Button*>(s)->images[i] : nullptr;
+}
 
 // gestures
 void* gr_init(void* s, SEL, void* target, SEL action) {
@@ -1792,18 +2194,20 @@ void* vc_collView(void* s, SEL) {
     return v;
 }
 
-// ---- UIImage (size only; nothing is drawn) and UIGraphics image contexts ----------------------
-struct Img { Class isa; double w, h; };
+// ---- UIImage methods and UIGraphics image contexts (contexts produce blank images of the right size) --
 Size gCtxSize{0, 0};
 void* img_self(void* s, SEL, ...) { return s; }
 Size img_size(void* s, SEL) { return {static_cast<Img*>(s)->w, static_cast<Img*>(s)->h}; }
-double img_scale(void*, SEL) { return 1.0; }
-void* img_nil(void*, SEL, void*) { return nullptr; }
-void* img_make(Size z) {
-    Img* i = static_cast<Img*>(allocInstance(lookUpClass("UIImage")));
-    i->w = z.w; i->h = z.h;
-    return autoreleaseObj(i);
+double img_scale(void* s, SEL) { return static_cast<Img*>(s)->scale > 0 ? static_cast<Img*>(s)->scale : 1.0; }
+void* img_named(void*, SEL, void* name) { return name ? uiImageNamed(nsStringValue(name)) : nullptr; }
+void* img_contentsOfFile(void* cls, SEL, void* path) {
+    if (!path) return nullptr;
+    std::string p = nsStringValue(path);
+    const size_t k = p.rfind('/');
+    return uiImageNamed(k == std::string::npos ? p : p.substr(k + 1));
 }
+void* img_initFile(void* s, SEL, void* path) { return img_contentsOfFile(nullptr, nullptr, path); }
+void* img_make(Size z) { return autoreleaseObj(imgMake(z.w, z.h, 0, 1.0)); }
 extern "C" {
 void ilayer_UIGraphicsBegin(double w, double h) { gCtxSize = {w, h}; }
 void ilayer_UIGraphicsBeginOpts(double w, double h, int, double) { gCtxSize = {w, h}; }
@@ -1821,6 +2225,92 @@ void* app_proxy(void*, SEL) {
     return p;
 }
 void app_noop(void*, SEL) {}
+
+// ---- UISlider / UISwitch / UISegmentedControl / UIProgressView ---------------------------------
+double wd_value(void* s, SEL) { return static_cast<Widget*>(s)->value; }
+void wd_setValue(void* s, SEL, float v) { static_cast<Widget*>(s)->value = v; }
+void wd_setValueAnim(void* s, SEL, float v, int) { static_cast<Widget*>(s)->value = v; }
+float wd_valueF(void* s, SEL) { return static_cast<float>(static_cast<Widget*>(s)->value); }
+float wd_min(void* s, SEL) { return static_cast<float>(static_cast<Widget*>(s)->minV); }
+float wd_max(void* s, SEL) { return static_cast<float>(static_cast<Widget*>(s)->maxV); }
+void wd_setMin(void* s, SEL, float v) { static_cast<Widget*>(s)->minV = v; }
+void wd_setMax(void* s, SEL, float v) { static_cast<Widget*>(s)->maxV = v; }
+void wd_setProgress(void* s, SEL, float v) { static_cast<Widget*>(s)->value = v; }
+void wd_setProgressAnim(void* s, SEL, float v, int) { static_cast<Widget*>(s)->value = v; }
+int wd_isOn(void* s, SEL) { return static_cast<Widget*>(s)->on; }
+void wd_setOn(void* s, SEL, int on) { static_cast<Widget*>(s)->on = on != 0; }
+void wd_setOnAnim(void* s, SEL, int on, int) { static_cast<Widget*>(s)->on = on != 0; }
+void* wd_initWidget(void* s, SEL, Rect f) {
+    View* v = V(s);
+    applyDefaults(v);
+    v->frame = f;
+    Widget* w = static_cast<Widget*>(s);
+    w->enabled = 1; w->maxV = 1; w->sel = -1;
+    if (isKindOf(s, gSlider) && v->frame.h < 1) v->frame.h = 31;
+    return s;
+}
+void* wd_initPlain(void* s, SEL) { return wd_initWidget(s, nullptr, Rect{0, 0, 0, 0}); }
+void* wd_items(Widget* w) {
+    if (!w->items) w->items = send<void*>(send<void*>(lookUpClass("NSMutableArray"), "alloc"), "init");
+    return w->items;
+}
+void* seg_initItems(void* s, SEL, void* items) {
+    wd_initWidget(s, nullptr, Rect{0, 0, 0, 29});
+    Widget* w = static_cast<Widget*>(s);
+    if (items) {
+        const unsigned long n = send<unsigned long>(items, "count");
+        for (unsigned long i = 0; i < n; ++i) send(wd_items(w), "addObject:", send<void*>(items, "objectAtIndex:", i));
+    }
+    return s;
+}
+long seg_count(void* s, SEL) { Widget* w = static_cast<Widget*>(s); return w->items ? static_cast<long>(send<unsigned long>(w->items, "count")) : 0; }
+long seg_selected(void* s, SEL) { return static_cast<Widget*>(s)->sel; }
+void seg_setSelected(void* s, SEL, long i) { static_cast<Widget*>(s)->sel = i; }
+void seg_insert(void* s, SEL, void* title, unsigned long at, int) {
+    Widget* w = static_cast<Widget*>(s);
+    void* arr = wd_items(w);
+    const unsigned long n = send<unsigned long>(arr, "count");
+    send(arr, "insertObject:atIndex:", title, at > n ? n : at);
+}
+void seg_setTitle(void* s, SEL, void* title, unsigned long at) {
+    Widget* w = static_cast<Widget*>(s);
+    void* arr = wd_items(w);
+    if (at < send<unsigned long>(arr, "count")) send(arr, "replaceObjectAtIndex:withObject:", at, title);
+}
+void* seg_titleAt(void* s, SEL, unsigned long at) {
+    Widget* w = static_cast<Widget*>(s);
+    return (w->items && at < send<unsigned long>(w->items, "count")) ? send<void*>(w->items, "objectAtIndex:", at) : nullptr;
+}
+void seg_removeAll(void* s, SEL) { Widget* w = static_cast<Widget*>(s); if (w->items) send(w->items, "removeAllObjects"); w->sel = -1; }
+// touches: the slider follows the finger, the switch toggles on a tap, segments select on a tap
+void slider_update(Widget* w, void* touches) {
+    Touch* t = static_cast<Touch*>(send<void*>(touches, "anyObject"));
+    if (!t || !w->enabled) return;
+    const Point o = absOrigin(w);
+    const double f = std::min(1.0, std::max(0.0, (t->x - o.x - 14) / std::max(1.0, w->frame.w - 28)));
+    const double nv = w->minV + f * (w->maxV - w->minV);
+    if (nv != w->value) { w->value = nv; sendActions(w, kValueChanged); }
+}
+void slider_began(void* s, SEL, void* touches, void*) { static_cast<Widget*>(s)->highlighted = 1; slider_update(static_cast<Widget*>(s), touches); }
+void slider_moved(void* s, SEL, void* touches, void*) { slider_update(static_cast<Widget*>(s), touches); }
+void slider_ended(void* s, SEL, void* touches, void*) { slider_update(static_cast<Widget*>(s), touches); static_cast<Widget*>(s)->highlighted = 0; }
+void switch_ended(void* s, SEL, void* touches, void*) {
+    Widget* w = static_cast<Widget*>(s);
+    Touch* t = static_cast<Touch*>(send<void*>(touches, "anyObject"));
+    if (!w->enabled || (t && !insideSlop(w, t))) return;
+    w->on = !w->on;
+    retainObj(w); sendActions(w, kValueChanged); releaseObj(w);
+}
+void seg_ended(void* s, SEL, void* touches, void*) {
+    Widget* w = static_cast<Widget*>(s);
+    Touch* t = static_cast<Touch*>(send<void*>(touches, "anyObject"));
+    const int64_t n = w->items ? static_cast<int64_t>(send<unsigned long>(w->items, "count")) : 0;
+    if (!t || !w->enabled || n == 0) return;
+    const Point o = absOrigin(w);
+    const int64_t i = std::min<int64_t>(n - 1, std::max<int64_t>(0, static_cast<int64_t>((t->x - o.x) / (w->frame.w / static_cast<double>(n)))));
+    if (i != w->sel) { w->sel = i; retainObj(w); sendActions(w, kValueChanged); releaseObj(w); }
+}
+void touch_noop(void*, SEL, void*, void*) {}
 
 // UIBarButtonItem / UINavigationItem (shown in the navigation bar)
 struct BarItem { Class isa; void* title; void* custom; void* target; SEL action; int32_t enabled, pad; };
@@ -2230,15 +2720,60 @@ void definePlaceholderViews() {
                           "setBounces:", "setPagingEnabled:", "setAlwaysBounceVertical:", "setContentInset:"})
         addNativeMethod(gScrollV, n, P(view_noopInt));
     // placeholders: real view classes (so addSubview: etc. stay memory-safe); behaviour is mostly missing
-    gImageView = defineNativeClass("UIImageView", cView, sizeof(View));
+    gImageView = defineNativeClass("UIImageView", cView, sizeof(ImageView));
     addNativeMethod(gImageView, "initWithImage:", P(view_initWithImage));
-    addNativeMethod(gImageView, "setImage:", P(view_noopArg));
-    for (const char* n : {"UINavigationBar", "UIToolbar", "UITabBar", "UIActivityIndicatorView", "UIProgressView", "UIPageControl",
+    addNativeMethod(gImageView, "setImage:", P(iv_setImage));
+    addNativeMethod(gImageView, "image", P(iv_image));
+    addNativeMethod(gImageView, "setContentMode:", P(iv_setMode));
+    addNativeMethod(gImageView, "contentMode", P(iv_mode));
+    for (const char* n : {"UINavigationBar", "UIToolbar", "UITabBar", "UIActivityIndicatorView", "UIPageControl",
                           "UIVisualEffectView", "UIWebView", "UIPickerView", "UIDatePicker", "UISearchBar", "UITableViewCell", "UICollectionViewCell",
                           "UIStackView", "WKWebView", "MKMapView", "GLKView", "MTKView"})
         defineNativeClass(n, cView, sizeof(View));
     for (const char* n : {"UITableView", "UICollectionView", "UITextView"}) defineNativeClass(n, gScrollV, sizeof(Scroll));
-    for (const char* n : {"UISegmentedControl", "UISwitch", "UISlider", "UIStepper"}) defineNativeClass(n, gControl, sizeof(Control));
+    defineNativeClass("UIStepper", gControl, sizeof(Control));
+    {
+        gSlider = defineNativeClass("UISlider", gControl, sizeof(Widget));
+        gSwitch = defineNativeClass("UISwitch", gControl, sizeof(Widget));
+        gSeg = defineNativeClass("UISegmentedControl", gControl, sizeof(Widget));
+        gProgress = defineNativeClass("UIProgressView", gControl, sizeof(Widget));
+        for (Class k : {gSlider, gSwitch, gSeg, gProgress}) {
+            addNativeMethod(k, "initWithFrame:", P(wd_initWidget));
+            addNativeMethod(k, "init", P(wd_initPlain));
+            addNativeMethod(k, "initWithCoder:", P(wd_initPlain));
+        }
+        addNativeMethod(gSlider, "value", P(wd_valueF));
+        addNativeMethod(gSlider, "setValue:", P(wd_setValue));
+        addNativeMethod(gSlider, "setValue:animated:", P(wd_setValueAnim));
+        addNativeMethod(gSlider, "minimumValue", P(wd_min));
+        addNativeMethod(gSlider, "maximumValue", P(wd_max));
+        addNativeMethod(gSlider, "setMinimumValue:", P(wd_setMin));
+        addNativeMethod(gSlider, "setMaximumValue:", P(wd_setMax));
+        addNativeMethod(gSlider, "touchesBegan:withEvent:", P(slider_began));
+        addNativeMethod(gSlider, "touchesMoved:withEvent:", P(slider_moved));
+        addNativeMethod(gSlider, "touchesEnded:withEvent:", P(slider_ended));
+        addNativeMethod(gProgress, "progress", P(wd_valueF));
+        addNativeMethod(gProgress, "setProgress:", P(wd_setProgress));
+        addNativeMethod(gProgress, "setProgress:animated:", P(wd_setProgressAnim));
+        addNativeMethod(gProgress, "touchesBegan:withEvent:", P(touch_noop));
+        addNativeMethod(gProgress, "touchesEnded:withEvent:", P(touch_noop));
+        addNativeMethod(gSwitch, "isOn", P(wd_isOn));
+        addNativeMethod(gSwitch, "setOn:", P(wd_setOn));
+        addNativeMethod(gSwitch, "setOn:animated:", P(wd_setOnAnim));
+        addNativeMethod(gSwitch, "touchesEnded:withEvent:", P(switch_ended));
+        addNativeMethod(gSeg, "initWithItems:", P(seg_initItems));
+        addNativeMethod(gSeg, "numberOfSegments", P(seg_count));
+        addNativeMethod(gSeg, "selectedSegmentIndex", P(seg_selected));
+        addNativeMethod(gSeg, "setSelectedSegmentIndex:", P(seg_setSelected));
+        addNativeMethod(gSeg, "insertSegmentWithTitle:atIndex:animated:", P(seg_insert));
+        addNativeMethod(gSeg, "setTitle:forSegmentAtIndex:", P(seg_setTitle));
+        addNativeMethod(gSeg, "titleForSegmentAtIndex:", P(seg_titleAt));
+        addNativeMethod(gSeg, "removeAllSegments", P(seg_removeAll));
+        addNativeMethod(gSeg, "touchesEnded:withEvent:", P(seg_ended));
+        for (const char* n : {"setTintColor:", "setMinimumTrackTintColor:", "setMaximumTrackTintColor:", "setThumbTintColor:", "setOnTintColor:", "setContinuous:", "setTrackTintColor:", "setProgressTintColor:"})
+            for (Class k : {gSlider, gSwitch, gSeg, gProgress}) addNativeMethod(k, n, P(view_noopArg));
+    }
+
     defineNativeClass("UITextField", gLabel, sizeof(Label));  // shows its text; no editing yet
 
     gGesture = defineNativeClass("UIGestureRecognizer", lookUpClass("NSObject"), sizeof(Gesture));
@@ -2321,17 +2856,37 @@ void definePlaceholderViews() {
     for (const char* n : {"UITabBarController", "UITableViewController", "UICollectionViewController", "UISplitViewController", "UIPageViewController"})
         defineNativeClass(n, gVC, sizeof(VC));
     {
+        gConsCls = defineNativeClass("NSLayoutConstraint", lookUpClass("NSObject"), sizeof(Cons));
+        addNativeClassMethod(gConsCls, "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:", P(cons_make));
+        addNativeClassMethod(gConsCls, "activateConstraints:", P(cons_activate));
+        addNativeMethod(gConsCls, "setActive:", P(cons_setActive));
+        addNativeMethod(gConsCls, "isActive", P(cons_isActive));
+        addNativeMethod(gConsCls, "constant", P(cons_constant));
+        addNativeMethod(gConsCls, "setConstant:", P(cons_setConstant));
+        addNativeMethod(gConsCls, "setPriority:", P(cons_setPriority));
+        addNativeMethod(gConsCls, "priority", P(cons_priority));
+        addNativeMethod(gConsCls, "setIdentifier:", P(view_noopArg));
+        addNativeMethod(gView, "addConstraint:", P(view_addConstraint));
+        addNativeMethod(gView, "addConstraints:", P(view_addConstraints));
+        addNativeMethod(gView, "removeConstraint:", P(view_removeConstraint));
+        addNativeMethod(gView, "constraints", P(view_constraints));
+        addNativeMethod(gView, "setTranslatesAutoresizingMaskIntoConstraints:", P(view_noopInt));
+    }
+    {
         gIdx = defineNativeClass("NSIndexPath", lookUpClass("NSObject"), sizeof(IdxPath));
         addNativeClassMethod(gIdx, "indexPathForItem:inSection:", P(idx_collection));
         addNativeMethod(gIdx, "item", P(idx_item));
         addNativeMethod(gIdx, "section", P(idx_section));
         addNativeMethod(gIdx, "row", P(idx_item));
-        Class img = defineNativeClass("UIImage", lookUpClass("NSObject"), sizeof(Img));
+        Class img = lookUpClass("UIImage") ? lookUpClass("UIImage") : defineNativeClass("UIImage", lookUpClass("NSObject"), sizeof(Img));
         addNativeMethod(img, "size", P(img_size));
         addNativeMethod(img, "scale", P(img_scale));
         for (const char* n : {"resizableImageWithCapInsets:", "stretchableImageWithLeftCapWidth:topCapHeight:", "imageWithRenderingMode:", "imageWithAlignmentRectInsets:"})
             addNativeMethod(img, n, P(img_self));
-        addNativeClassMethod(img, "imageNamed:", P(img_nil));
+        addNativeClassMethod(img, "imageNamed:", P(img_named));
+        addNativeClassMethod(img, "imageNamed:inBundle:compatibleWithTraitCollection:", P(img_named));
+        addNativeClassMethod(img, "imageWithContentsOfFile:", P(img_contentsOfFile));
+        addNativeMethod(img, "initWithContentsOfFile:", P(img_initFile));
         gAppearance = defineNativeClass("_UIAppearanceProxy", lookUpClass("NSObject"), sizeof(void*));
         addNativeClassMethod(gView, "appearance", P(app_proxy));
         for (const char* n : {"setTintColor:", "setBackgroundColor:", "setTextColor:", "setFont:", "setTitleColor:forState:", "setTitleTextAttributes:forState:", "setBackgroundImage:forState:"})
@@ -2505,10 +3060,14 @@ void defineAll() {
     addNativeMethod(l, "setBorderColor:", P(layer_setBorderColor));
     addNativeMethod(l, "masksToBounds", P(layer_masks));
     addNativeMethod(l, "setMasksToBounds:", P(layer_setMasks));
-    addNativeMethod(l, "setShadowColor:", P(layer_noop));
-    addNativeMethod(l, "setShadowOffset:", P(view_noopDouble));
-    addNativeMethod(l, "setShadowOpacity:", P(view_noopDouble));
-    addNativeMethod(l, "setShadowRadius:", P(view_noopDouble));
+    addNativeMethod(l, "setShadowColor:", P(layer_setShadowColor));
+    addNativeMethod(l, "setShadowOffset:", P(layer_setShadowOffset));
+    addNativeMethod(l, "setShadowOpacity:", P(layer_setShadowOpacity));
+    addNativeMethod(l, "shadowOpacity", P(layer_shadowOpacity));
+    addNativeMethod(l, "setShadowRadius:", P(layer_setShadowRadius));
+    addNativeMethod(l, "setBackgroundColor:", P(layer_setBg));
+    addNativeMethod(l, "backgroundColor", P(layer_bg));
+    addNativeMethod(l, "setOpacity:", P(layer_setOpacity));
 
     // UILabel
     Class lb = gLabel;
@@ -2554,7 +3113,9 @@ void defineAll() {
     addNativeMethod(b, "buttonType", P(btn_type));
     addNativeMethod(b, "sizeThatFits:", P(btn_sizeThatFits));
     addNativeMethod(b, "sizeToFit", P(btn_sizeToFit));
-    addNativeMethod(b, "setImage:forState:", P(view_noopArg));  // no UIImage yet: accepted and ignored
+    addNativeMethod(b, "setImage:forState:", P(btn_setImage));
+    addNativeMethod(b, "setBackgroundImage:forState:", P(btn_setBgImage));
+    addNativeMethod(b, "imageForState:", P(btn_imageFor));
     addNativeMethod(b, "setBackgroundImage:forState:", P(view_noopArg));
 
     // UIViewController
@@ -2691,6 +3252,7 @@ using objc::detail::H;
 
 void hostReset() {
     objc::detail::collMap().clear();
+    objc::detail::consMap().clear();
     // Views of an unloaded program are leaked on purpose: releasing them could call its code.
     objc::detail::gWindows.clear();
     objc::detail::gPendingViews.clear();

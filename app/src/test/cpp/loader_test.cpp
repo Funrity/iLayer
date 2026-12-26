@@ -1,6 +1,7 @@
 // Host test for the Stage 3 loader. On x86 hosts the images are only mapped and
 // their fixups verified; on ARM64 Linux hosts (CI arm runner, device) the
 // programs are executed as well.
+#include <zlib.h>
 #include <fcntl.h>
 #include <map>
 #include <unistd.h>
@@ -20,6 +21,7 @@
 #include "loader/libsystem_shim.h"
 #include "loader/run_archive.h"
 #include "loader/loader.h"
+#include "ui/png.h"
 #include "loader/runner.h"
 #include "loader/selftest.h"
 #include "loader/selftest_images.h"
@@ -390,6 +392,142 @@ void testCollection() {
     CHECK(csend("NSIndexPath", "indexPathForItem:inSection:", 2l, 1l) != nullptr);
 }
 
+
+std::vector<uint8_t> makePng(bool cgbi, int w, int h, const std::vector<uint8_t>& rgba) {
+    std::vector<uint8_t> raw;
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0);
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* p = &rgba[(static_cast<size_t>(y) * w + x) * 4];
+            if (cgbi) {  // BGRA, premultiplied
+                raw.push_back(static_cast<uint8_t>(p[2] * p[3] / 255)); raw.push_back(static_cast<uint8_t>(p[1] * p[3] / 255));
+                raw.push_back(static_cast<uint8_t>(p[0] * p[3] / 255)); raw.push_back(p[3]);
+            } else {
+                for (int k = 0; k < 4; ++k) raw.push_back(p[k]);
+            }
+        }
+    }
+    std::vector<uint8_t> z(raw.size() + 64);
+    z_stream zs{};
+    deflateInit2(&zs, 6, Z_DEFLATED, cgbi ? -15 : 15, 8, Z_DEFAULT_STRATEGY);
+    zs.next_in = raw.data(); zs.avail_in = static_cast<uInt>(raw.size());
+    zs.next_out = z.data(); zs.avail_out = static_cast<uInt>(z.size());
+    deflate(&zs, Z_FINISH);
+    z.resize(zs.total_out);
+    deflateEnd(&zs);
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    auto chunk = [&](const char* t, const std::vector<uint8_t>& b) {
+        for (int i = 3; i >= 0; --i) out.push_back(static_cast<uint8_t>(b.size() >> (8 * i)));
+        out.insert(out.end(), t, t + 4);
+        out.insert(out.end(), b.begin(), b.end());
+        out.insert(out.end(), 4, 0);  // CRC (ignored by the decoder)
+    };
+    if (cgbi) chunk("CgBI", {0, 0, 0, 0});
+    std::vector<uint8_t> ihdr = {0, 0, 0, static_cast<uint8_t>(w), 0, 0, 0, static_cast<uint8_t>(h), 8, 6, 0, 0, 0};
+    chunk("IHDR", ihdr);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    return out;
+}
+void testImages() {
+    using namespace uitest;
+    ui::hostReset();
+    const std::vector<uint8_t> px = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128};
+    for (bool cgbi : {false, true}) {
+        ui::DecodedImage di;
+        CHECK(ui::decodePng(makePng(cgbi, 2, 2, px).data(), makePng(cgbi, 2, 2, px).size(), di));
+        CHECK(di.w == 2 && di.h == 2);
+        CHECK(di.argb[0] == 0xFFFF0000u && di.argb[1] == 0xFF00FF00u && di.argb[2] == 0xFF0000FFu);
+        CHECK((di.argb[3] >> 24) == 128);
+    }
+    std::map<std::string, std::vector<uint8_t>> files;
+    files["icon@2x.png"] = makePng(true, 2, 2, px);
+    ui::nib::setBundle(std::move(files));
+    void* img = csend("UIImage", "imageNamed:", str("icon"));
+    CHECK(img != nullptr);
+    struct Size { double w, h; };
+    Size z = tsend<Size>(img, "size");
+    CHECK(z.w == 1 && z.h == 1);
+    CHECK(csend("UIImage", "imageNamed:", str("missing")) == nullptr);
+    ui::setScreenPixels(1170, 2532);
+    void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+    void* iv = tsend(csend("UIImageView", "alloc"), "initWithImage:", img);
+    tsend(iv, "setFrame:", Rect{10, 10, 100, 100});
+    void* root = tsend(csend("UIViewController", "alloc"), "init");
+    tsend(root, "view");
+    tsend(tsend(root, "view"), "addSubview:", iv);
+    tsend(window, "setRootViewController:", root);
+    tsend(window, "makeKeyAndVisible");
+    ui::renderNow();
+    std::vector<uint8_t> f;
+    uint64_t sq = 0;
+    ui::copyFrame(0, &f, &sq);
+    bool hasDef = false, hasDraw = false;
+    // frame = 16 byte header, then ops; ops 6 (definition) and 7 (draw) appear as bytes in the stream
+    CHECK(f.size() > 16 + 1 + 12 + 16);
+    for (size_t i = 16; i + 1 < f.size(); ++i) {
+        if (f[i] == 6 && i + 12 < f.size() && f[i + 5] == 2 && f[i + 9] == 2) hasDef = true;
+        if (f[i] == 7) hasDraw = true;
+    }
+    
+    CHECK(hasDef && hasDraw);
+    ui::nib::clearBundle();
+}
+
+
+void testAutoLayout() {
+    using namespace uitest;
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+    void* root = tsend(csend("UIViewController", "alloc"), "init");
+    void* rv = tsend(root, "view");
+    void* child = tsend(csend("UIView", "alloc"), "initWithFrame:", Rect{0, 0, 10, 10});
+    tsend(rv, "addSubview:", child);
+    auto con = [&](long a1, void* second, long a2, double c) {
+        return csend("NSLayoutConstraint", "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:", child, a1, 0l, second, a2, 1.0, c);
+    };
+    tsend(rv, "addConstraint:", con(1, rv, 1, 20));    // left = container.left + 20
+    tsend(rv, "addConstraint:", con(2, rv, 2, -20));   // right = container.right - 20
+    tsend(rv, "addConstraint:", con(3, rv, 3, 10));    // top
+    tsend(rv, "addConstraint:", con(8, nullptr, 0, 50));  // height = 50
+    tsend(window, "setRootViewController:", root);
+    tsend(window, "makeKeyAndVisible");
+    ui::renderNow();
+    Rect f = tsend<Rect>(child, "frame");
+    CHECK(f.w == 390 - 40 && f.h == 50 && f.y == 10 && f.x == 20);
+}
+
+
+void testWidgets() {
+    using namespace uitest;
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    void* window = tsend(csend("UIWindow", "alloc"), "initWithFrame:", Rect{0, 0, 390, 844});
+    void* root = tsend(csend("UIViewController", "alloc"), "init");
+    void* rv = tsend(root, "view");
+    void* slider = tsend(csend("UISlider", "alloc"), "initWithFrame:", Rect{20, 100, 300, 31});
+    void* sw = tsend(csend("UISwitch", "alloc"), "initWithFrame:", Rect{20, 200, 51, 31});
+    void* seg = tsend(csend("UISegmentedControl", "alloc"), "initWithItems:", objc::detail::nsArrayMake({str("One"), str("Two")}));
+    tsend(seg, "setFrame:", Rect{20, 300, 300, 29});
+    tsend(rv, "addSubview:", slider);
+    tsend(rv, "addSubview:", sw);
+    tsend(rv, "addSubview:", seg);
+    tsend(window, "setRootViewController:", root);
+    tsend(window, "makeKeyAndVisible");
+    ui::renderNow();
+    ui::dispatchTouchNow(ui::kTouchBegan, 170, 115);
+    ui::dispatchTouchNow(ui::kTouchEnded, 170, 115);
+    float v = tsend<float>(slider, "value");
+    CHECK(v > 0.45f && v < 0.55f);
+    ui::dispatchTouchNow(ui::kTouchBegan, 40, 215);
+    ui::dispatchTouchNow(ui::kTouchEnded, 40, 215);
+    CHECK(tsend<int>(sw, "isOn") == 1);
+    ui::dispatchTouchNow(ui::kTouchBegan, 280, 314);
+    ui::dispatchTouchNow(ui::kTouchEnded, 280, 314);
+    CHECK(tsend<long>(seg, "selectedSegmentIndex") == 1);
+}
+
 void testUIKitMore() {
     using namespace uitest;
     ui::hostReset();
@@ -723,6 +861,9 @@ int main() {
     testStoryboard();
     testStoryboardSwapper();
     testCollection();
+    testImages();
+    testAutoLayout();
+    testWidgets();
     testObjcRegistration();
     testSelfTest();
     testErrors();

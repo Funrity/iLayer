@@ -25,6 +25,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -118,6 +120,22 @@ private fun AppCanvas(onStop: () -> Unit) {
                         drawContext.canvas.save()
                         drawContext.canvas.clipPath(path)
                         clips++
+                    }
+                    is DrawOp.Image -> DisplayList.bitmaps[op.id]?.let { bmp ->
+                        drawImage(
+                            bmp, dstOffset = androidx.compose.ui.unit.IntOffset((op.x * scale).toInt(), (op.y * scale).toInt()),
+                            dstSize = androidx.compose.ui.unit.IntSize((op.w * scale).toInt().coerceAtLeast(1), (op.h * scale).toInt().coerceAtLeast(1)),
+                            alpha = op.alpha.coerceIn(0f, 1f), filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
+                        )
+                    }
+                    is DrawOp.Shadow -> drawIntoCanvas { c ->
+                        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+                        paint.color = 0x01000000
+                        paint.setShadowLayer(op.blur * scale, op.dx * scale, op.dy * scale, op.argb)
+                        c.nativeCanvas.drawRoundRect(
+                            op.x * scale, op.y * scale, (op.x + op.w) * scale, (op.y + op.h) * scale,
+                            op.radius * scale, op.radius * scale, paint,
+                        )
                     }
                     DrawOp.Unclip -> if (clips > 0) {
                         drawContext.canvas.restore()

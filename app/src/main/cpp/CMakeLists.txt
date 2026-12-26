@@ -4,7 +4,7 @@
 # and, via the top-level CMakeLists.txt, for host-side builds of the tests.
 cmake_minimum_required(VERSION 3.22.1)
 
-project(ilayer_native VERSION 0.9.14 LANGUAGES C CXX)
+project(ilayer_native VERSION 0.9.15 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -86,6 +86,7 @@ add_library(ilayer_loader STATIC
     objc/foundation_more.cpp
     ui/uikit.cpp
     ui/nib.cpp
+    ui/png.cpp
     loader/selftest.cpp
 )
 target_link_libraries(ilayer_loader PUBLIC ilayer_analysis)
