@@ -416,6 +416,26 @@ void* str_appendFormat_impl(void* s, SEL, void* fmt, const uint64_t* va) {
     return nullptr;
 }
 void str_appendString(void* s, SEL, void* o) { setStr(static_cast<NSStr*>(s), sv(s) + sv(o)); }
+static size_t clampOff(const std::string& t, uint64_t v) { return v > t.size() ? t.size() : static_cast<size_t>(v); }
+void str_deleteChars(void* s, SEL, NSRange r) {
+    std::string t = sv(s);
+    size_t a = clampOff(t, r.location), n = clampOff(t, r.length);
+    if (a + n > t.size()) n = t.size() - a;
+    t.erase(a, n);
+    setStr(static_cast<NSStr*>(s), t);
+}
+void str_insertString(void* s, SEL, void* o, unsigned long at) {
+    std::string t = sv(s);
+    t.insert(clampOff(t, at), sv(o));
+    setStr(static_cast<NSStr*>(s), t);
+}
+void str_replaceChars(void* s, SEL, NSRange r, void* o) {
+    std::string t = sv(s);
+    size_t a = clampOff(t, r.location), n = clampOff(t, r.length);
+    if (a + n > t.size()) n = t.size() - a;
+    t.replace(a, n, sv(o));
+    setStr(static_cast<NSStr*>(s), t);
+}
 void str_setString(void* s, SEL, void* o) { setStr(static_cast<NSStr*>(s), sv(o)); }
 void str_dealloc(void* s, SEL) {
     NSStr* st = static_cast<NSStr*>(s);
@@ -1088,6 +1108,9 @@ void initFoundation() {
     addNativeClassMethod(s, "stringWithFormat:", P(ilayer_va_stringWithFormat));
     Class ms = gNSMutableString;
     addNativeMethod(ms, "appendString:", P(str_appendString));
+    addNativeMethod(ms, "deleteCharactersInRange:", P(str_deleteChars));
+    addNativeMethod(ms, "insertString:atIndex:", P(str_insertString));
+    addNativeMethod(ms, "replaceCharactersInRange:withString:", P(str_replaceChars));
     addNativeMethod(ms, "appendFormat:", P(ilayer_va_appendFormat));
     addNativeMethod(ms, "setString:", P(str_setString));
 

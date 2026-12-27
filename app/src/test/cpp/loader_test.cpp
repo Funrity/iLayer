@@ -530,6 +530,43 @@ void testWidgets() {
 }
 
 
+void testBatch() {
+    using namespace uitest;
+    ui::hostReset();
+    ui::setScreenPixels(1170, 2532);
+    // Core Data @dynamic properties
+    void* mo = tsend(csend("NSManagedObject", "alloc"), "init");
+    auto dyn = [](void* o, const char* n, void* a) {
+        objc::SEL sl = objc::registerSelector(n);
+        return reinterpret_cast<void* (*)(void*, objc::SEL, void*)>(objc::detail::lookupForSendImp(o, sl))(o, sl, a);
+    };
+    dyn(mo, "setBitrate:", reinterpret_cast<void*>(static_cast<intptr_t>(10000)));
+    CHECK(reinterpret_cast<intptr_t>(dyn(mo, "bitrate", nullptr)) == 10000);
+    CHECK(dyn(mo, "framerate", nullptr) == nullptr);
+    // NSMutableString editing
+    void* ms = tsend(csend("NSMutableString", "alloc"), "initWithString:", str("Hello, world"));
+    struct Rng { unsigned long l, n; };
+    tsend<void, Rng>(ms, "deleteCharactersInRange:", Rng{5, 7});
+    tsend<void, void*, unsigned long>(ms, "insertString:atIndex:", str("!"), 5ul);
+    CHECK(objc::detail::nsStringValue(ms) == "Hello!");
+    // NSCharacterSet trimming
+    void* ws = csend("NSCharacterSet", "whitespaceCharacterSet");
+    void* trimmed = tsend(str("  abc \t"), "stringByTrimmingCharactersInSet:", ws);
+    CHECK(objc::detail::nsStringValue(trimmed) == "abc");
+    // NSMutableData
+    void* md = tsend(csend("NSMutableData", "alloc"), "init");
+    tsend<void, const char*, unsigned long>(md, "appendBytes:length:", "abcd", 4ul);
+    CHECK(tsend<unsigned long>(md, "length") == 4);
+    // UIPageControl / UITableViewCell
+    void* pc = tsend(csend("UIPageControl", "alloc"), "initWithFrame:", Rect{0, 0, 100, 20});
+    tsend<void, long>(pc, "setNumberOfPages:", 3);
+    tsend<void, long>(pc, "setCurrentPage:", 2);
+    CHECK(tsend<long>(pc, "numberOfPages") == 3 && tsend<long>(pc, "currentPage") == 2);
+    void* cell = tsend(tsend(csend("UITableViewCell", "alloc"), "initWithStyle:reuseIdentifier:", 0l, str("x")), "self");
+    CHECK(tsend(cell, "textLabel") != nullptr && tsend(cell, "contentView") == cell);
+    ui::renderNow();
+}
+
 void testCarRobust() {
     ui::CarCatalog c;
     std::vector<uint8_t> junk(4096);
@@ -877,6 +914,7 @@ int main() {
     testImages();
     testAutoLayout();
     testWidgets();
+    testBatch();
     testCarRobust();
     testObjcRegistration();
     testSelfTest();

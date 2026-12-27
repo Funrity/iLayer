@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <array>
 #include <map>
 #include <set>
 #include "png.h"
@@ -108,13 +109,16 @@ struct Window : View {
 struct VC { Class isa; void* view; void* title; int32_t loaded, pad; void* nav; void* presented; void* presenting; void* navItem; };
 struct Scroll : View { double cw, ch; };
 struct Gesture { Class isa; void* target; SEL action; View* view; int64_t taps; int64_t state; };
-struct Nav : VC { void* stack; void* bar; void* content; void* titleLabel; void* backBtn; void* leftBtn; void* rightBtn; void* leftCustom; void* rightCustom; int32_t barHidden, pad2; };
+struct Nav : VC { void* stack; void* bar; void* content; void* titleLabel; void* backBtn; void* leftBtn; void* rightBtn; void* leftCustom; void* rightCustom; int32_t barHidden, barStyle; };
 struct AlertAction { Class isa; void* title; void* handler; int64_t style; };
 struct Alert : VC { void* message; void* actions; int64_t style; };
 struct App { Class isa; void* delegate; Window* keyWindow; };
 struct Touch { Class isa; double x, y; View* view; int64_t phase; };
 struct Cons { Class isa; View* first; View* second; int64_t a1, a2, rel; double mult, constant, priority; int32_t active, pad; };
 Class gConsCls;
+std::map<void*, std::array<double, 4>>& viewProps() { static std::map<void*, std::array<double, 4>> m; return m; }
+std::map<void*, void*>& cellParts() { static std::map<void*, void*> m; return m; }
+std::map<void*, Nav*>& barOwner() { static std::map<void*, Nav*> m; return m; }
 void* cons_make(void*, SEL, void* first, long a1, long rel, void* second, long a2, double mult, double constant);
 void cons_attach(Cons* c, View* container);
 struct Img { Class isa; double w, h; int64_t id; double scale; };
@@ -1046,6 +1050,8 @@ void* nibBuild(NibBuild& b, uint32_t idx) {
                     if (gNavItem && isKindOf(item, gNavItem)) setObj(&static_cast<VC*>(obj)->navItem, item);
         if (const auto* t = nibFindDeep(b, o, "UITitle"))
             if (void* s = nibString(b, t)) send(obj, "setTitle:", s);
+        if (gNavVC && isKindOf(obj, gNavVC))
+            if (const auto* bs = nibFindDeep(b, o, "UIBarStyle")) static_cast<Nav*>(obj)->barStyle = static_cast<int32_t>(nibNumber(*bs));
     }
     b.depth--;
     return obj;
@@ -1556,6 +1562,36 @@ void renderView(DL& dl, View* v, double ox, double oy, double a) {
         }
         a /= dim;
     }
+    {
+        const std::string kn = classNameOf(*static_cast<Class*>(static_cast<void*>(v)));
+        auto pr = [&](int k, double d) { auto it = viewProps().find(v); return it == viewProps().end() ? d : it->second[k]; };
+        auto fillc = [&](double fx, double fy, double fw, double fh, double rad, uint32_t c) {
+            dl.u8(1); dl.f32(fx); dl.f32(fy); dl.f32(fw); dl.f32(fh); dl.f32(rad); dl.u32(c);
+        };
+        auto strokec = [&](double fx, double fy, double fw, double fh, double rad, double lw, uint32_t c) {
+            dl.u8(2); dl.f32(fx); dl.f32(fy); dl.f32(fw); dl.f32(fh); dl.f32(rad); dl.f32(lw); dl.u32(c);
+        };
+        auto al8 = [&](double f) { return static_cast<uint32_t>(std::lround(255.0 * std::min(1.0, std::max(0.0, a * f)))) << 24; };
+        if (kn == "UIPageControl") {
+            const int n = static_cast<int>(pr(0, 0)), cur = static_cast<int>(pr(1, 0));
+            const double step = 14, d = 7;
+            const double sx = x + (w - step * n) / 2 + (step - d) / 2, sy = y + (h - d) / 2;
+            for (int i = 0; i < n; ++i)
+                fillc(sx + i * step, sy, d, d, d / 2, i == cur ? (al8(1) | 0x00808080u) : (al8(0.35) | 0x00808080u));
+        } else if (kn == "UIActivityIndicatorView") {
+            if (pr(0, 1) != 0) {
+                const double d = std::min(w, h) > 0 ? std::min(w, h) : 20;
+                strokec(x + (w - d) / 2 + 2, y + (h - d) / 2 + 2, d - 4, d - 4, d / 2, 2, al8(0.6) | 0x00808080u);
+            }
+        } else if (kn == "UIStepper") {
+            fillc(x, y, w, h, 7, al8(1) | 0x00EDEDEDu);
+            strokec(x, y, w, h, 7, 1, al8(1) | 0x00C8C8C8u);
+            fillc(x + w / 2, y + 6, 1, h - 12, 0, al8(1) | 0x00C8C8C8u);
+            fillc(x + w / 4 - 6, y + h / 2 - 1, 12, 2, 1, al8(1) | 0x00007AFFu);
+            fillc(x + 3 * w / 4 - 6, y + h / 2 - 1, 12, 2, 1, al8(1) | 0x00007AFFu);
+            fillc(x + 3 * w / 4 - 1, y + h / 2 - 6, 2, 12, 1, al8(1) | 0x00007AFFu);
+        }
+    }
     if (gImageView && isKindOf(v, gImageView)) {
         ImageView* iv = static_cast<ImageView*>(v);
         emitImage(dl, iv->image, x, y, w, h, iv->mode, a);
@@ -1575,7 +1611,13 @@ void renderView(DL& dl, View* v, double ox, double oy, double a) {
         }
         void* title = (hi && b->titles[1]) ? b->titles[1] : b->titles[0];
         void* color = (hi && b->colors[1]) ? b->colors[1] : b->colors[0];
-        text(l, title, color, x, y, w, h, (hi && !b->colors[1]) ? 0.4 : (b->enabled ? 1.0 : 0.4));
+        double tx = x, tw = w;
+        if (fgImg && b->titles[0] && !nsStringValue(b->titles[0]).empty()) {
+            const Img* im = static_cast<Img*>(fgImg);
+            tx = x + 6 + im->w + 6;
+            tw = std::max(0.0, x + w - tx - 6);
+        }
+        text(l, title, color, tx, y, tw, h, (hi && !b->colors[1]) ? 0.4 : (b->enabled ? 1.0 : 0.4));
     } else if (isKindOf(v, gLabel)) {
         Label* l = static_cast<Label*>(v);
         text(l, l->text, l->color, x, y, w, h, 1.0);
@@ -2257,6 +2299,170 @@ void* app_proxy(void*, SEL) {
 }
 void app_noop(void*, SEL) {}
 
+// ---- batch of general-purpose stand-ins -----------------------------------------------------------
+struct Insets { double t, l, b, r; };
+Insets view_safeArea(void*, SEL) { return {20, 0, 0, 0}; }
+int vc_zero(void*, SEL) { return 0; }
+void* appProxySelf(void*, SEL) { return app_proxy(nullptr, nullptr); }
+void view_animateSpring(void*, SEL, double, double, double, double, unsigned long, void* anim, void* done) { callBlock(anim); callBlockBool(done, 1); }
+void* cell_init(void* s, SEL, long, void*) { return send<void*>(s, "initWithFrame:", Rect{0, 0, 320, 44}); }
+void* cell_self(void* s, SEL) { return s; }
+void* cellLabel(void* s, int which) {
+    auto key = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(s) + static_cast<uintptr_t>(which));
+    auto it = cellParts().find(key);
+    if (it != cellParts().end()) return it->second;
+    View* cv = V(s);
+    Label* l = static_cast<Label*>(send<void*>(send<void*>(gLabel, "alloc"), "initWithFrame:",
+                                               Rect{which == 1 ? 15.0 : cv->frame.w - 95, 0, which == 1 ? cv->frame.w - 110 : 80.0, cv->frame.h}));
+    l->align = which == 1 ? 0 : 2;
+    setObj(&l->font, newFont(which == 1 ? 17 : 15, false));
+    if (which == 2) setObj(&l->color, newColor(gColor, 0.56, 0.56, 0.58, 1));
+    insertSub(cv, l, -1);
+    releaseObj(l);
+    cellParts()[key] = l;
+    return l;
+}
+void* cell_textLabel(void* s, SEL) { return cellLabel(s, 1); }
+void* cell_detailLabel(void* s, SEL) { return cellLabel(s, 2); }
+void* cell_imageView(void* s, SEL) {
+    auto key = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(s) + 3);
+    auto it = cellParts().find(key);
+    if (it != cellParts().end()) return it->second;
+    View* cv = V(s);
+    void* iv = send<void*>(send<void*>(gImageView, "alloc"), "initWithFrame:", Rect{10, 6, 32, 32});
+    insertSub(cv, V(iv), -1);
+    releaseObj(iv);
+    cellParts()[key] = iv;
+    return iv;
+}
+void vp_set(void* s, int k, double v) { auto& a = viewProps()[s]; if (a == std::array<double, 4>{}) a = {0, 0, 0, 0}; a[k] = v; }
+double vp_get(void* s, int k, double d) { auto it = viewProps().find(s); return it == viewProps().end() ? d : it->second[k]; }
+void pc_setPages(void* s, SEL, long n) { vp_set(s, 0, static_cast<double>(n)); }
+long pc_pages(void* s, SEL) { return static_cast<long>(vp_get(s, 0, 0)); }
+void pc_setCur(void* s, SEL, long n) { vp_set(s, 1, static_cast<double>(n)); }
+long pc_cur(void* s, SEL) { return static_cast<long>(vp_get(s, 1, 0)); }
+void ai_start(void* s, SEL) { vp_set(s, 0, 1); V(s)->hidden = 0; }
+void ai_stop(void* s, SEL) { vp_set(s, 0, 0); }
+int ai_is(void* s, SEL) { return vp_get(s, 0, 1) != 0; }
+void st_setValue(void* s, SEL, double v) { vp_set(s, 0, v); }
+double st_value(void* s, SEL) { return vp_get(s, 0, 0); }
+void st_setMin(void* s, SEL, double v) { vp_set(s, 1, v); }
+void st_setMax(void* s, SEL, double v) { vp_set(s, 2, v); }
+void st_setStep(void* s, SEL, double v) { vp_set(s, 3, v); }
+
+// NSThread: threads never run (a detached thread would spin forever on the single UI thread).
+Class gThreadCls, gOpQueueCls, gOpCls, gCharSetCls, gAttrCls;
+void* thr_current(void* c, SEL) { static void* t = nullptr; if (!t) t = allocInstance(static_cast<Class>(c)); return t; }
+int thr_isMain(void*, SEL) { return 1; }
+void thr_sleep(void*, SEL, double) {}
+void thr_noop3(void*, SEL, SEL, void*, void*) {}
+void* thr_self(void* s, SEL, SEL, void*, void*) { return s; }
+// NSOperationQueue / NSBlockOperation: blocks run later on the main loop.
+struct Op { Class isa; void* blocks[8]; int32_t n, cancelled; };
+void* opq_main(void* c, SEL) { static void* q = nullptr; if (!q) q = allocInstance(static_cast<Class>(c)); return q; }
+void opq_addBlock(void*, SEL, void* blk) {
+    if (!blk) return;
+    void* b = blockRetain(blk);
+    postTask(0, [b] { callBlock(b); blockRelease(b); });
+}
+void op_runAll(Op* o) { for (int i = 0; i < o->n; ++i) callBlock(o->blocks[i]); }
+void opq_addOp(void*, SEL, void* op) {
+    if (!op) return;
+    void* r = retainObj(op);
+    postTask(0, [r] { if (!static_cast<Op*>(r)->cancelled) op_runAll(static_cast<Op*>(r)); releaseObj(r); });
+}
+void* op_make(void* c, SEL, void* blk) {
+    Op* o = static_cast<Op*>(allocInstance(static_cast<Class>(c)));
+    if (blk) o->blocks[o->n++] = blockRetain(blk);
+    return autoreleaseObj(o);
+}
+void op_add(void* s, SEL, void* blk) { Op* o = static_cast<Op*>(s); if (blk && o->n < 8) o->blocks[o->n++] = blockRetain(blk); }
+void op_start(void* s, SEL) { op_runAll(static_cast<Op*>(s)); }
+void op_cancel(void* s, SEL) { static_cast<Op*>(s)->cancelled = 1; }
+int op_isCancelled(void* s, SEL) { return static_cast<Op*>(s)->cancelled; }
+// NSCharacterSet
+struct CSet { Class isa; int32_t kind, inverted; char* chars; };
+void* cs_make(void* c, SEL sel) {
+    static const std::map<std::string, int> kinds = {
+        {"whitespaceCharacterSet", 1}, {"whitespaceAndNewlineCharacterSet", 2}, {"newlineCharacterSet", 3},
+        {"decimalDigitCharacterSet", 4}, {"letterCharacterSet", 5}, {"alphanumericCharacterSet", 6},
+        {"punctuationCharacterSet", 7}, {"uppercaseLetterCharacterSet", 8}, {"lowercaseLetterCharacterSet", 9},
+        {"URLQueryAllowedCharacterSet", 6}, {"URLHostAllowedCharacterSet", 6}, {"URLPathAllowedCharacterSet", 6},
+        {"URLUserAllowedCharacterSet", 6}, {"URLFragmentAllowedCharacterSet", 6}, {"controlCharacterSet", 10},
+        {"symbolCharacterSet", 11}, {"illegalCharacterSet", 12}};
+    CSet* cs = static_cast<CSet*>(allocInstance(static_cast<Class>(c)));
+    auto it = kinds.find(sel);
+    cs->kind = it == kinds.end() ? 12 : it->second;
+    return autoreleaseObj(cs);
+}
+void* cs_withChars(void* c, SEL, void* str) {
+    CSet* cs = static_cast<CSet*>(allocInstance(static_cast<Class>(c)));
+    cs->kind = 100;
+    cs->chars = strdup(nsStringValue(str).c_str());
+    return autoreleaseObj(cs);
+}
+bool cs_has(const CSet* cs, unsigned c) {
+    bool r = false;
+    switch (cs->kind) {
+        case 1: r = c == ' ' || c == '\t'; break;
+        case 2: r = c == ' ' || c == '\t' || c == '\n' || c == '\r'; break;
+        case 3: r = c == '\n' || c == '\r'; break;
+        case 4: r = c >= '0' && c <= '9'; break;
+        case 5: r = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128; break;
+        case 6: r = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128; break;
+        case 7: r = c < 128 && std::ispunct(static_cast<int>(c)) != 0; break;
+        case 8: r = c >= 'A' && c <= 'Z'; break;
+        case 9: r = c >= 'a' && c <= 'z'; break;
+        case 10: r = c < 32 || c == 127; break;
+        case 11: r = c == '$' || c == '+' || c == '<' || c == '=' || c == '>' || c == '^' || c == '`' || c == '|' || c == '~'; break;
+        case 100: r = cs->chars && c < 256 && std::strchr(cs->chars, static_cast<int>(c)) != nullptr && c != 0; break;
+        default: break;
+    }
+    return cs->inverted ? !r : r;
+}
+int cs_member(void* s, SEL, unsigned short c) { return cs_has(static_cast<CSet*>(s), c); }
+void* cs_inverted(void* s, SEL) {
+    CSet* o = static_cast<CSet*>(s);
+    CSet* cs = static_cast<CSet*>(allocInstance(*static_cast<Class*>(s)));
+    cs->kind = o->kind; cs->chars = o->chars ? strdup(o->chars) : nullptr; cs->inverted = !o->inverted;
+    return autoreleaseObj(cs);
+}
+void* str_trimSet(void* s, SEL, void* set) {
+    std::string t = nsStringValue(s);
+    if (!set) return s;
+    const CSet* cs = static_cast<CSet*>(set);
+    size_t a = 0, b = t.size();
+    while (a < b && cs_has(cs, static_cast<unsigned char>(t[a]))) ++a;
+    while (b > a && cs_has(cs, static_cast<unsigned char>(t[b - 1]))) --b;
+    return nsStringMake(t.substr(a, b - a));
+}
+void* str_selfArg(void* s, SEL, void*) { return s; }
+void* str_selfInt(void* s, SEL, unsigned long) { return s; }
+// NSAttributedString keeps just the plain text.
+struct Attr { Class isa; void* str; };
+void* attr_initStr(void* s, SEL, void* str) { setObj(&static_cast<Attr*>(s)->str, str ? send<void*>(str, "copy") : nsStringMake("")); return s; }
+void* attr_initStrAttrs(void* s, SEL, void* str, void*) { return attr_initStr(s, nullptr, str); }
+void* attr_init(void* s, SEL) { setObj(&static_cast<Attr*>(s)->str, nsStringMake("")); return s; }
+void* attr_string(void* s, SEL) { return static_cast<Attr*>(s)->str; }
+unsigned long attr_length(void* s, SEL) { return nsStringValue(static_cast<Attr*>(s)->str).size(); }
+void attr_append(void* s, SEL, void* o) {
+    setObj(&static_cast<Attr*>(s)->str, nsStringMake(nsStringValue(static_cast<Attr*>(s)->str) + (o ? nsStringValue(static_cast<Attr*>(o)->str) : "")));
+}
+void attr_noop3(void*, SEL, void*, void*, void*) {}
+void attr_noop2(void*, SEL, void*, void*) {}
+void* attr_cls(void* c, SEL, void* str) {
+    void* a = attr_initStr(allocInstance(static_cast<Class>(c)), nullptr, str);
+    return autoreleaseObj(a);
+}
+void* lbl_attributedText(void* s, SEL) {
+    void* a = allocInstance(gAttrCls);
+    setObj(&static_cast<Attr*>(a)->str, static_cast<Label*>(s)->text ? static_cast<Label*>(s)->text : nsStringMake(""));
+    return autoreleaseObj(a);
+}
+void lbl_setAttributedText(void* s, SEL, void* a) { if (a) send(s, "setText:", static_cast<Attr*>(a)->str); }
+void btn_setAttributedTitle(void* s, SEL, void* a, unsigned long st) { if (a) send(s, "setTitle:forState:", static_cast<Attr*>(a)->str, st); }
+
+
 // ---- UISlider / UISwitch / UISegmentedControl / UIProgressView ---------------------------------
 double wd_value(void* s, SEL) { return static_cast<Widget*>(s)->value; }
 void wd_setValue(void* s, SEL, float v) { static_cast<Widget*>(s)->value = v; }
@@ -2407,6 +2613,29 @@ void* vc_navigationItem(void* s, SEL) {
     return vc->navItem;
 }
 
+void navApplyStyle(Nav* n) {
+    if (!n->bar || !n->titleLabel) return;
+    const bool dark = n->barStyle == 1;
+    setObj(&V(n->bar)->bg, dark ? newColor(gColor, 0.11, 0.11, 0.12, 1) : newColor(gColor, 0.97, 0.97, 0.97, 1));
+    setObj(&static_cast<Label*>(n->titleLabel)->color, dark ? newColor(gColor, 1, 1, 1, 1) : newColor(gColor, 0, 0, 0, 1));
+}
+void navbar_setStyle(void* s, SEL, long st) {
+    auto it = barOwner().find(s);
+    if (it == barOwner().end()) return;
+    it->second->barStyle = static_cast<int32_t>(st);
+    navApplyStyle(it->second);
+}
+void navbar_setBarTint(void* s, SEL, void* c) {
+    if (c) setObj(&V(s)->bg, c);
+}
+void navbar_setTitleAttrs(void* s, SEL, void* d) {
+    auto it = barOwner().find(s);
+    if (it == barOwner().end() || !d) return;
+    void* c = send<void*>(d, "objectForKey:", nsStringMake("NSColor"));
+    if (!c) c = send<void*>(d, "objectForKey:", nsStringMake("NSForegroundColorAttributeName"));
+    if (c) setObj(&static_cast<Label*>(it->second->titleLabel)->color, c);
+}
+
 void navPlaceItems(Nav* n, NavItem* ni) {
     View* bar = V(n->bar);
     for (void** c : {&n->leftCustom, &n->rightCustom})
@@ -2487,7 +2716,7 @@ void nav_loadView(void* s, SEL) {
     setObj(&root->bg, newColor(gColor, 1, 1, 1, 1));
     View* content = V(send<void*>(send<void*>(gView, "alloc"), "initWithFrame:", Rect{0, 64, w, h - 64}));
     content->autoresize = 18;
-    View* bar = V(send<void*>(send<void*>(gView, "alloc"), "initWithFrame:", Rect{0, 0, w, 64}));
+    View* bar = V(send<void*>(send<void*>(lookUpClass("UINavigationBar") ? lookUpClass("UINavigationBar") : gView, "alloc"), "initWithFrame:", Rect{0, 0, w, 64}));
     setObj(&bar->bg, newColor(gColor, 0.97, 0.97, 0.97, 1));
     bar->autoresize = 2;
     Label* title = static_cast<Label*>(send<void*>(send<void*>(gLabel, "alloc"), "initWithFrame:", Rect{60, 20, w - 120, 44}));
@@ -2512,6 +2741,8 @@ void nav_loadView(void* s, SEL) {
     insertSub(root, content, -1);
     insertSub(root, bar, -1);
     n->content = content; n->bar = bar; n->titleLabel = title; n->backBtn = back;
+    barOwner()[bar] = n;
+    navApplyStyle(n);
     setObj(&n->view, root);
     releaseObj(root); releaseObj(content); releaseObj(bar); releaseObj(title);
     navRefresh(n);
@@ -2945,6 +3176,122 @@ void definePlaceholderViews() {
         addNativeMethod(gButton, "setContentEdgeInsets:", P(view_noopArg));
         addNativeMethod(gLayer, "setShadowPath:", P(layer_setShadowPath));
         addNativeMethod(gNavVC, "navigationBar", P(+[](void* s, SEL) { return static_cast<Nav*>(s)->bar; }));
+        // ---- batch: animations, appearance, cells, small controls, Foundation helpers ----
+        addNativeClassMethod(gView, "animateWithDuration:delay:usingSpringWithDamping:initialSpringVelocity:options:animations:completion:", P(view_animateSpring));
+        addNativeMethod(gVC, "automaticallyAdjustsScrollViewInsets", P(vc_zero));
+        addNativeMethod(gView, "safeAreaInsets", P(view_safeArea));
+        addNativeMethod(gAppearance, "titleLabel", P(appProxySelf));
+        addNativeMethod(gAppearance, "appearanceWhenContainedIn:", P(appProxySelf));
+        for (const char* n : {"setBackgroundImage:forState:barMetrics:", "setDividerImage:forLeftSegmentState:rightSegmentState:barMetrics:",
+                              "setBarTintColor:", "setShadowImage:", "setBarStyle:", "setTranslucent:", "setSeparatorColor:", "setTitleTextAttributes:",
+                              "setSelectedImage:", "setBackgroundVerticalPositionAdjustment:forBarMetrics:", "setTitlePositionAdjustment:forBarMetrics:",
+                              "setBackIndicatorImage:", "setBackIndicatorTransitionMaskImage:", "setTextAttributes:forState:", "setThumbTintColor:",
+                              "setOnTintColor:", "setMinimumTrackTintColor:", "setMaximumTrackTintColor:", "setSelectedTitleTextAttributes:"})
+            addNativeMethod(gAppearance, n, P(view_noopArg));
+        {
+            Class nb = lookUpClass("UINavigationBar");
+            addNativeMethod(nb, "setBarStyle:", P(navbar_setStyle));
+            addNativeMethod(nb, "setBarTintColor:", P(navbar_setBarTint));
+            addNativeMethod(nb, "setTitleTextAttributes:", P(navbar_setTitleAttrs));
+            for (const char* n : {"setTranslucent:", "setShadowImage:", "setBackgroundImage:forBarMetrics:"})
+                addNativeMethod(nb, n, P(view_noopArg));
+            addNativeMethod(gNavVC, "setNavigationBarHidden:", P(+[](void* s, SEL, uint32_t h) { nav_setBarHidden(s, nullptr, h, 0); }));
+        }
+        for (const char* cn : {"UITableViewCell", "UICollectionViewCell"}) {
+            Class k = lookUpClass(cn);
+            addNativeMethod(k, "contentView", P(cell_self));
+            addNativeMethod(k, "backgroundView", P(cell_self));
+            for (const char* n : {"setAccessoryType:", "setSelectionStyle:", "setSeparatorInset:", "setSelectedBackgroundView:", "setBackgroundView:", "setAccessoryView:", "setEditingAccessoryType:"})
+                addNativeMethod(k, n, P(view_noopArg));
+        }
+        {
+            Class k = lookUpClass("UITableViewCell");
+            addNativeMethod(k, "initWithStyle:reuseIdentifier:", P(cell_init));
+            addNativeMethod(k, "textLabel", P(cell_textLabel));
+            addNativeMethod(k, "detailTextLabel", P(cell_detailLabel));
+            addNativeMethod(k, "imageView", P(cell_imageView));
+        }
+        {
+            Class k = lookUpClass("UIPageControl");
+            addNativeMethod(k, "setNumberOfPages:", P(pc_setPages));
+            addNativeMethod(k, "numberOfPages", P(pc_pages));
+            addNativeMethod(k, "setCurrentPage:", P(pc_setCur));
+            addNativeMethod(k, "currentPage", P(pc_cur));
+            for (const char* n : {"setPageIndicatorTintColor:", "setCurrentPageIndicatorTintColor:", "setHidesForSinglePage:"})
+                addNativeMethod(k, n, P(view_noopArg));
+            Class a = lookUpClass("UIActivityIndicatorView");
+            addNativeMethod(a, "startAnimating", P(ai_start));
+            addNativeMethod(a, "stopAnimating", P(ai_stop));
+            addNativeMethod(a, "isAnimating", P(ai_is));
+            for (const char* n : {"setHidesWhenStopped:", "setActivityIndicatorViewStyle:", "setColor:"})
+                addNativeMethod(a, n, P(view_noopArg));
+            addNativeMethod(a, "initWithActivityIndicatorStyle:", P(+[](void* s, SEL, long) { return send<void*>(s, "initWithFrame:", Rect{0, 0, 20, 20}); }));
+            Class st = lookUpClass("UIStepper");
+            addNativeMethod(st, "setValue:", P(st_setValue));
+            addNativeMethod(st, "value", P(st_value));
+            addNativeMethod(st, "setMinimumValue:", P(st_setMin));
+            addNativeMethod(st, "setMaximumValue:", P(st_setMax));
+            addNativeMethod(st, "setStepValue:", P(st_setStep));
+        }
+        {
+            Class nso = lookUpClass("NSObject");
+            gThreadCls = defineNativeClass("NSThread", nso, sizeof(void*) * 2);
+            addNativeClassMethod(gThreadCls, "currentThread", P(thr_current));
+            addNativeClassMethod(gThreadCls, "mainThread", P(thr_current));
+            addNativeClassMethod(gThreadCls, "isMainThread", P(thr_isMain));
+            addNativeMethod(gThreadCls, "isMainThread", P(thr_isMain));
+            addNativeClassMethod(gThreadCls, "sleepForTimeInterval:", P(thr_sleep));
+            addNativeClassMethod(gThreadCls, "detachNewThreadSelector:toTarget:withObject:", P(thr_noop3));
+            addNativeMethod(gThreadCls, "initWithTarget:selector:object:", P(+[](void* s, SEL, void*, SEL, void*) { return s; }));
+            for (const char* n : {"start", "cancel"}) addNativeMethod(gThreadCls, n, P(view_noop));
+            for (const char* n : {"setName:", "setStackSize:", "setThreadPriority:"}) addNativeMethod(gThreadCls, n, P(view_noopArg));
+            gOpCls = defineNativeClass("NSOperation", nso, sizeof(Op));
+            addNativeMethod(gOpCls, "start", P(op_start));
+            addNativeMethod(gOpCls, "main", P(op_start));
+            addNativeMethod(gOpCls, "cancel", P(op_cancel));
+            addNativeMethod(gOpCls, "isCancelled", P(op_isCancelled));
+            Class bo = defineNativeClass("NSBlockOperation", gOpCls, sizeof(Op));
+            addNativeClassMethod(bo, "blockOperationWithBlock:", P(op_make));
+            addNativeMethod(bo, "addExecutionBlock:", P(op_add));
+            for (const char* n : {"setQueuePriority:", "setCompletionBlock:", "addDependency:"}) addNativeMethod(gOpCls, n, P(view_noopArg));
+            gOpQueueCls = defineNativeClass("NSOperationQueue", nso, sizeof(void*) * 2);
+            addNativeClassMethod(gOpQueueCls, "mainQueue", P(opq_main));
+            addNativeClassMethod(gOpQueueCls, "currentQueue", P(opq_main));
+            addNativeMethod(gOpQueueCls, "addOperationWithBlock:", P(opq_addBlock));
+            addNativeMethod(gOpQueueCls, "addOperation:", P(opq_addOp));
+            for (const char* n : {"setMaxConcurrentOperationCount:", "setName:", "setSuspended:", "setQualityOfService:"})
+                addNativeMethod(gOpQueueCls, n, P(view_noopArg));
+            for (const char* n : {"cancelAllOperations", "waitUntilAllOperationsAreFinished"}) addNativeMethod(gOpQueueCls, n, P(view_noop));
+            gCharSetCls = defineNativeClass("NSCharacterSet", nso, sizeof(CSet));
+            for (const char* n : {"whitespaceCharacterSet", "whitespaceAndNewlineCharacterSet", "newlineCharacterSet", "decimalDigitCharacterSet",
+                                  "letterCharacterSet", "alphanumericCharacterSet", "punctuationCharacterSet", "uppercaseLetterCharacterSet",
+                                  "lowercaseLetterCharacterSet", "URLQueryAllowedCharacterSet", "URLHostAllowedCharacterSet", "URLPathAllowedCharacterSet",
+                                  "URLUserAllowedCharacterSet", "URLFragmentAllowedCharacterSet", "controlCharacterSet", "symbolCharacterSet", "illegalCharacterSet"})
+                addNativeClassMethod(gCharSetCls, n, P(cs_make));
+            addNativeClassMethod(gCharSetCls, "characterSetWithCharactersInString:", P(cs_withChars));
+            addNativeMethod(gCharSetCls, "characterIsMember:", P(cs_member));
+            addNativeMethod(gCharSetCls, "invertedSet", P(cs_inverted));
+            Class ns = lookUpClass("NSString");
+            addNativeMethod(ns, "stringByTrimmingCharactersInSet:", P(str_trimSet));
+            addNativeMethod(ns, "stringByAddingPercentEncodingWithAllowedCharacters:", P(str_selfArg));
+            addNativeMethod(ns, "stringByAddingPercentEscapesUsingEncoding:", P(str_selfInt));
+            addNativeMethod(ns, "stringByRemovingPercentEncoding", P(cell_self));
+            gAttrCls = defineNativeClass("NSAttributedString", nso, sizeof(Attr));
+            addNativeMethod(gAttrCls, "initWithString:", P(attr_initStr));
+            addNativeMethod(gAttrCls, "initWithString:attributes:", P(attr_initStrAttrs));
+            addNativeMethod(gAttrCls, "string", P(attr_string));
+            addNativeMethod(gAttrCls, "length", P(attr_length));
+            addNativeClassMethod(gAttrCls, "attributedStringWithString:", P(attr_cls));
+            Class ma = defineNativeClass("NSMutableAttributedString", gAttrCls, sizeof(Attr));
+            addNativeMethod(ma, "init", P(attr_init));
+            addNativeMethod(ma, "appendAttributedString:", P(attr_append));
+            addNativeMethod(ma, "addAttribute:value:range:", P(attr_noop3));
+            addNativeMethod(ma, "setAttributes:range:", P(attr_noop2));
+            addNativeMethod(gLabel, "attributedText", P(lbl_attributedText));
+            addNativeMethod(gLabel, "setAttributedText:", P(lbl_setAttributedText));
+            addNativeMethod(gButton, "setAttributedTitle:forState:", P(btn_setAttributedTitle));
+        }
+
     }
 
     {
@@ -3284,6 +3631,9 @@ using objc::detail::H;
 void hostReset() {
     objc::detail::collMap().clear();
     objc::detail::consMap().clear();
+    objc::detail::viewProps().clear();
+    objc::detail::cellParts().clear();
+    objc::detail::barOwner().clear();
     // Views of an unloaded program are leaked on purpose: releasing them could call its code.
     objc::detail::gWindows.clear();
     objc::detail::gPendingViews.clear();

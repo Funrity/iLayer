@@ -187,6 +187,42 @@ unsigned long data_length(void* s, SEL) { return static_cast<Data*>(s)->len; }
 const void* data_bytes(void* s, SEL) { return static_cast<Data*>(s)->bytes; }
 void data_dealloc(void* s, SEL) { std::free(static_cast<Data*>(s)->bytes); static_cast<Data*>(s)->bytes = nullptr; nsobjectDealloc(s); }
 
+void data_append(void* s, SEL, void* o) {
+    Data* d = static_cast<Data*>(s);
+    if (!o) return;
+    Data* e = static_cast<Data*>(o);
+    d->bytes = static_cast<uint8_t*>(std::realloc(d->bytes, d->len + e->len + 1));
+    if (e->len) std::memcpy(d->bytes + d->len, e->bytes, e->len);
+    d->len += e->len;
+}
+void data_appendBytes(void* s, SEL, const void* b, unsigned long n) {
+    Data* d = static_cast<Data*>(s);
+    d->bytes = static_cast<uint8_t*>(std::realloc(d->bytes, d->len + n + 1));
+    if (b && n) std::memcpy(d->bytes + d->len, b, n);
+    d->len += n;
+}
+void data_setLength(void* s, SEL, unsigned long n) {
+    Data* d = static_cast<Data*>(s);
+    d->bytes = static_cast<uint8_t*>(std::realloc(d->bytes, n + 1));
+    if (n > d->len) std::memset(d->bytes + d->len, 0, n - d->len);
+    d->len = n;
+}
+void* data_initWithData(void* s, SEL, void* o) {
+    if (o) data_appendBytes(s, nullptr, static_cast<Data*>(o)->bytes, static_cast<Data*>(o)->len);
+    return s;
+}
+void* data_cls_withData(void* cls, SEL, void* o) {
+    return ret(data_make(static_cast<Class>(cls), o ? static_cast<Data*>(o)->bytes : nullptr, o ? static_cast<Data*>(o)->len : 0));
+}
+void* data_fromFile(void* cls, SEL, void*) { return nullptr; }
+struct Rng { uint64_t location, length; };
+void* data_subdata(void* s, SEL, Rng r) {
+    Data* d = static_cast<Data*>(s);
+    unsigned long a = r.location > d->len ? d->len : r.location;
+    unsigned long n = r.length > d->len - a ? d->len - a : r.length;
+    return ret(data_make(*reinterpret_cast<Class*>(s), d->bytes + a, n));
+}
+
 // C functions
 void* ilayer_objc_retainAutorelease(void* o) { return o ? autoreleaseObj(retainObj(o)) : nullptr; }
 int ilayer_setenv(const char* n, const char* v, int overwrite) { return n && v ? ::setenv(n, v, overwrite) : -1; }
@@ -259,6 +295,17 @@ void initFoundationExtra() {
     addNativeMethod(gData, "length", P(data_length));
     addNativeMethod(gData, "bytes", P(data_bytes));
     addNativeMethod(gData, "dealloc", P(data_dealloc));
+    addNativeClassMethod(gData, "dataWithData:", P(data_cls_withData));
+    addNativeClassMethod(gData, "dataWithContentsOfFile:", P(data_fromFile));
+    addNativeClassMethod(gData, "dataWithContentsOfURL:", P(data_fromFile));
+    addNativeMethod(gData, "initWithData:", P(data_initWithData));
+    addNativeMethod(gData, "subdataWithRange:", P(data_subdata));
+    Class mdata = defineNativeClass("NSMutableData", gData, sizeof(Data));
+    addNativeClassMethod(mdata, "data", P(data_data));
+    addNativeClassMethod(mdata, "dataWithCapacity:", P(+[](void* c, SEL, unsigned long) { return data_data(c, nullptr); }));
+    addNativeMethod(mdata, "appendData:", P(data_append));
+    addNativeMethod(mdata, "appendBytes:length:", P(data_appendBytes));
+    addNativeMethod(mdata, "setLength:", P(data_setLength));
 }
 
 void* foundationExtraResolve(const std::string& s) {

@@ -2,6 +2,7 @@
 
 #include "objc_internal.h"
 
+#include <map>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -105,7 +106,36 @@ std::string describeSend(void* self, SEL s) {
 }
 
 // Lenient mode (programs run for exploration): an unknown message is recorded and answers nil.
-extern "C" void* ilayer_objc_unrecognized(void* self, SEL s) {
+std::map<std::pair<void*, std::string>, void*> g_dynProps;
+
+bool isManagedObject(void* self) {
+    if (!self) return false;
+    const Class c0 = isaOf(self);
+    const ClassInfo* c0i = infoOf(c0);
+    if (!c0i || c0i->meta) return false;
+    for (Class c = c0; c; c = c->superclass) {
+        const ClassInfo* ci = infoOf(c);
+        if (ci && ci->name == "NSManagedObject") return true;
+    }
+    return false;
+}
+
+extern "C" void* ilayer_objc_unrecognized(void* self, SEL s, void* a0) {
+    // Core Data @dynamic properties: setFoo: stores, foo returns the stored value.
+    if (s && isManagedObject(self)) {
+        std::string n = s;
+        std::lock_guard<std::mutex> lk(g_lenientMu);
+        if (n.size() > 4 && n.compare(0, 3, "set") == 0 && n.back() == ':') {
+            std::string key = n.substr(3, n.size() - 4);
+            if (!key.empty()) key[0] = static_cast<char>(tolower(key[0]));
+            g_dynProps[{self, key}] = a0;
+            return nullptr;
+        }
+        if (n.find(':') == std::string::npos) {
+            auto it = g_dynProps.find({self, n});
+            return it == g_dynProps.end() ? nullptr : it->second;
+        }
+    }
     if (!g_lenientMsgs.load()) fatalUnrecognized(self, s);
     const std::string d = describeSend(self, s);
     std::lock_guard<std::mutex> lk(g_lenientMu);
@@ -882,6 +912,7 @@ void setLenientMessages(bool on) {
     if (on) {
         std::lock_guard<std::mutex> lk(g_lenientMu);
         g_lenientLog.clear();
+        g_dynProps.clear();
     }
     g_lenientMsgs.store(on);
 }
