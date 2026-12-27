@@ -180,6 +180,9 @@ void* ilayer_NSSearchPath(long dir, unsigned long, uint32_t) {
     const char* p = dir == 9 ? "/var/mobile/Documents" : dir == 5 ? "/var/mobile/Library" : dir == 13 ? "/var/mobile/Library/Caches" : "/var/mobile/Library";
     return nsArrayMake({nsStringMake(p)});
 }
+void* ilayer_NSHomeDirectory() { return nsStringMake("/var/mobile"); }
+void* ilayer_NSHomeDirectoryForUser(void*) { return nsStringMake("/var/mobile"); }
+void* ilayer_NSUserName() { return nsStringMake("mobile"); }
 void* ilayer_NSTemporaryDirectory() { return nsStringMake("/tmp/"); }
 void* ilayer_CFRetain(void* o) { return o ? retainObj(o) : nullptr; }
 void ilayer_CFRelease(void* o) { if (o) releaseObj(o); }
@@ -330,6 +333,30 @@ void initFoundationMore() {
             for (unsigned long i = 0; i < n; ++i) send(self, "addObject:", send<void*>(arr, "objectAtIndex:", i));
         }));
     }
+    {
+        ::setenv("HOME", "/var/mobile", 1);
+        ::setenv("CFFIXED_USER_HOME", "/var/mobile", 1);
+        ::setenv("TMPDIR", "/tmp/", 1);
+        // NSProcessInfo
+        Class pi = defineNativeClass("NSProcessInfo", nso, sizeof(Lock));
+        addNativeClassMethod(pi, "processInfo", P(+[](void* c, SEL) { static void* p = nullptr; if (!p) p = allocInstance(static_cast<Class>(c)); return p; }));
+        addNativeMethod(pi, "processName", P(+[](void*, SEL) { return nsStringMake("app"); }));
+        addNativeMethod(pi, "hostName", P(+[](void*, SEL) { return nsStringMake("localhost"); }));
+        addNativeMethod(pi, "globallyUniqueString", P(+[](void*, SEL) { return nsStringMake("00000000-0000-4000-8000-000000000000"); }));
+        addNativeMethod(pi, "environment", P(+[](void*, SEL) { return send<void*>(lookUpClass("NSDictionary"), "dictionary"); }));
+        addNativeMethod(pi, "arguments", P(+[](void*, SEL) { return nsArrayMake({}); }));
+        addNativeMethod(pi, "activeProcessorCount", P(+[](void*, SEL) -> unsigned long { return 4; }));
+        addNativeMethod(pi, "processorCount", P(+[](void*, SEL) -> unsigned long { return 8; }));
+        addNativeMethod(pi, "physicalMemory", P(+[](void*, SEL) -> unsigned long long { return 8ull << 30; }));
+        addNativeMethod(pi, "systemUptime", P(+[](void*, SEL) -> double { return 1000.0; }));
+        addNativeMethod(pi, "isLowPowerModeEnabled", P(+[](void*, SEL) -> int { return 0; }));
+        addNativeMethod(pi, "isOperatingSystemAtLeastVersion:", P(+[](void*, SEL, void*, void*, void*) -> int { return 1; }));
+        for (const char* n : {"setProcessName:", "disableSuddenTermination", "enableSuddenTermination"}) addNativeMethod(pi, n, P(+[](void*, SEL, void*) {}));
+        // NSUUID
+        Class uu = defineNativeClass("NSUUID", nso, sizeof(Lock));
+        addNativeMethod(uu, "UUIDString", P(+[](void*, SEL) { return nsStringMake("00000000-0000-4000-8000-000000000001"); }));
+        addNativeClassMethod(uu, "UUID", P(+[](void* c, SEL) { return autoreleaseObj(allocInstance(static_cast<Class>(c))); }));
+    }
     gFm = defineNativeClass("NSFileManager", nso, sizeof(Lock));
     addNativeClassMethod(gFm, "defaultManager", P(fm_default));
     addNativeMethod(gFm, "fileExistsAtPath:", P(fm_no));
@@ -341,6 +368,9 @@ void initFoundationMore() {
 
 void* foundationMoreResolve(const std::string& s) {
     if (s == "_NSSearchPathForDirectoriesInDomains") return P(ilayer_NSSearchPath);
+    if (s == "_NSHomeDirectory") return P(ilayer_NSHomeDirectory);
+    if (s == "_NSHomeDirectoryForUser") return P(ilayer_NSHomeDirectoryForUser);
+    if (s == "_NSUserName" || s == "_NSFullUserName") return P(ilayer_NSUserName);
     if (s == "_NSTemporaryDirectory") return P(ilayer_NSTemporaryDirectory);
     if (s == "_CFRetain") return P(ilayer_CFRetain);
     if (s == "_CFRelease") return P(ilayer_CFRelease);
