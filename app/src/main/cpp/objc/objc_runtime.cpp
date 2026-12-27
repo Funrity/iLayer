@@ -534,7 +534,9 @@ int ilayer_class_addIvar(Class cls, const char* name, size_t size, uint8_t align
     if (off + size > it->second.cap) return 0;
     it->second.end = static_cast<uint32_t>(off + size);
     infoOf(cls)->instanceSize = std::max<uint32_t>(infoOf(cls)->instanceSize, it->second.end);
-    dynIvars()[{cls, name}] = new DynIvar{name, off};
+    static std::deque<DynIvar> store;
+    store.push_back(DynIvar{name, off});
+    dynIvars()[{cls, name}] = &store.back();
     return 1;
 }
 void* ilayer_class_getInstanceVariable(Class cls, const char* name) {
