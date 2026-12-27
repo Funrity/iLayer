@@ -51,6 +51,10 @@ struct LoadStats {
     std::string firstUnpatchable;
 };
 
+extern uintptr_t g_tlvInit;
+extern size_t g_tlvInitSize, g_tlvTotal;
+extern uint8_t* g_tlvBlock;
+
 struct SectionInfo {
     std::string segment;  // "__DATA"
     std::string name;     // "__objc_classlist"

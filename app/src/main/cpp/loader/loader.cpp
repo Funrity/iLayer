@@ -769,6 +769,18 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
         img->sections_.push_back({rs.segment, rs.name, img->base_ + static_cast<uintptr_t>(rs.addr - lo), rs.size});
     }
 
+    // Thread-local variables: threads never run, so one block serves the whole process.
+    {
+        uintptr_t lo2 = 0, hi2 = 0, dataEnd = 0;
+        for (const auto& sc : img->sections_) {
+            if (sc.name != "__thread_data" && sc.name != "__thread_bss") continue;
+            if (!lo2 || sc.addr < lo2) lo2 = sc.addr;
+            hi2 = std::max<uintptr_t>(hi2, sc.addr + sc.size);
+            if (sc.name == "__thread_data") dataEnd = sc.addr + sc.size;
+        }
+        if (lo2) { g_tlvInit = lo2; g_tlvInitSize = dataEnd > lo2 ? dataEnd - lo2 : 0; g_tlvTotal = hi2 - lo2; g_tlvBlock = nullptr; }
+    }
+
     // Defined symbols (for lookups such as "_main").
     if (nsyms && symOff && strOff && strSize <= (64u << 20)) {
         std::vector<uint8_t> nl, st;

@@ -242,6 +242,18 @@ int shim_toupper(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
 }
 }  // namespace
 
+uintptr_t g_tlvInit = 0;
+size_t g_tlvInitSize = 0, g_tlvTotal = 0;
+uint8_t* g_tlvBlock = nullptr;
+struct TlvDesc { void* (*thunk)(TlvDesc*); uint64_t key; uint64_t offset; };
+static void* shim_tlv_get_addr(TlvDesc* d) {
+    if (!g_tlvBlock) {
+        g_tlvBlock = static_cast<uint8_t*>(std::calloc(1, (g_tlvTotal ? g_tlvTotal : 0) + 4096));
+        if (g_tlvInit && g_tlvInitSize) std::memcpy(g_tlvBlock, reinterpret_cast<void*>(g_tlvInit), g_tlvInitSize);
+    }
+    return g_tlvBlock + d->offset;
+}
+
 void* LibSystemShim::resolve(const std::string& library, const std::string& symbol) {
     // Only the libSystem family (or a flat lookup) is shimmed.
     if (!library.empty() && library.rfind("/usr/lib/libSystem", 0) != 0 && library.rfind("/usr/lib/system/", 0) != 0) return nullptr;
@@ -280,6 +292,7 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         m["_gettimeofday"] = reinterpret_cast<void*>(&shim_gettimeofday);
         m["_memset_pattern16"] = reinterpret_cast<void*>(&shim_memset_pattern16);
         m["_perror"] = reinterpret_cast<void*>(&shim_perror);
+        m["__tlv_bootstrap"] = reinterpret_cast<void*>(&shim_tlv_get_addr);
         m["_bzero"] = reinterpret_cast<void*>(&shim_bzero);
         m["_dispatch_semaphore_create"] = reinterpret_cast<void*>(&shim_sem_create);
         m["_dispatch_semaphore_signal"] = reinterpret_cast<void*>(&shim_sem_signal);
