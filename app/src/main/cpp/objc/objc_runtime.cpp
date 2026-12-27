@@ -17,6 +17,67 @@
 #include "../loader/libsystem_shim.h"
 #include "../loader/runner.h"
 
+extern "C" {
+void ilayer_objc_release_x0();
+void ilayer_objc_release_x1();
+void ilayer_objc_release_x2();
+void ilayer_objc_release_x3();
+void ilayer_objc_release_x4();
+void ilayer_objc_release_x5();
+void ilayer_objc_release_x6();
+void ilayer_objc_release_x7();
+void ilayer_objc_release_x8();
+void ilayer_objc_release_x9();
+void ilayer_objc_release_x10();
+void ilayer_objc_release_x11();
+void ilayer_objc_release_x12();
+void ilayer_objc_release_x13();
+void ilayer_objc_release_x14();
+void ilayer_objc_release_x15();
+void ilayer_objc_release_x16();
+void ilayer_objc_release_x17();
+void ilayer_objc_release_x18();
+void ilayer_objc_release_x19();
+void ilayer_objc_release_x20();
+void ilayer_objc_release_x21();
+void ilayer_objc_release_x22();
+void ilayer_objc_release_x23();
+void ilayer_objc_release_x24();
+void ilayer_objc_release_x25();
+void ilayer_objc_release_x26();
+void ilayer_objc_release_x27();
+void ilayer_objc_release_x28();
+void ilayer_objc_retain_x0();
+void ilayer_objc_retain_x1();
+void ilayer_objc_retain_x2();
+void ilayer_objc_retain_x3();
+void ilayer_objc_retain_x4();
+void ilayer_objc_retain_x5();
+void ilayer_objc_retain_x6();
+void ilayer_objc_retain_x7();
+void ilayer_objc_retain_x8();
+void ilayer_objc_retain_x9();
+void ilayer_objc_retain_x10();
+void ilayer_objc_retain_x11();
+void ilayer_objc_retain_x12();
+void ilayer_objc_retain_x13();
+void ilayer_objc_retain_x14();
+void ilayer_objc_retain_x15();
+void ilayer_objc_retain_x16();
+void ilayer_objc_retain_x17();
+void ilayer_objc_retain_x18();
+void ilayer_objc_retain_x19();
+void ilayer_objc_retain_x20();
+void ilayer_objc_retain_x21();
+void ilayer_objc_retain_x22();
+void ilayer_objc_retain_x23();
+void ilayer_objc_retain_x24();
+void ilayer_objc_retain_x25();
+void ilayer_objc_retain_x26();
+void ilayer_objc_retain_x27();
+void ilayer_objc_retain_x28();
+}
+
 namespace ilayer::objc {
 
 namespace {
@@ -430,6 +491,70 @@ void* ilayer_objc_getProperty(void* self, SEL, ptrdiff_t offset, int) {
 void* ilayer_objc_getClass(const char* name) { return name ? lookUpClass(name) : nullptr; }
 void* ilayer_object_getClass(void* o) { return isaOf(o); }
 SEL ilayer_sel_registerName(const char* n) { return registerSelector(n); }
+
+// ---- classes built at run time (Rust's objc crates, plugins): allocateClassPair + addMethod/addIvar ----
+struct DynIvar { std::string name; uint32_t offset; };
+struct DynClass { uint32_t end; uint32_t cap; };
+std::map<Class, DynClass>& dynClasses() { static std::map<Class, DynClass> m; return m; }
+std::map<std::pair<Class, std::string>, DynIvar*>& dynIvars() { static std::map<std::pair<Class, std::string>, DynIvar*> m; return m; }
+
+void* ilayer_objc_allocateClassPair(Class super, const char* name, size_t extra) {
+    (void)extra;
+    if (!name || lookUpClass(name)) return nullptr;  // the name is taken
+    const ClassInfo* si = super ? infoOf(super) : nullptr;
+    const uint32_t base = si ? si->instanceSize : sizeof(void*);
+    constexpr uint32_t kSlack = 1024;
+    static std::deque<std::string> names;
+    names.push_back(name);
+    Class c = detail::defineNativeClass(names.back().c_str(), super, base + kSlack);
+    dynClasses()[c] = {base, base + kSlack};
+    return c;
+}
+void ilayer_objc_registerClassPair(Class) {}
+void ilayer_objc_disposeClassPair(Class) {}
+int ilayer_class_addMethod(Class cls, SEL s, IMP imp, const char*) {
+    ClassInfo* ci = infoOf(cls);
+    if (!ci || !s || !imp) return 0;
+    const bool had = ci->methods.count(s) != 0;
+    ci->methods[s] = imp;
+    return had ? 0 : 1;
+}
+IMP ilayer_class_replaceMethod(Class cls, SEL s, IMP imp, const char*) {
+    ClassInfo* ci = infoOf(cls);
+    if (!ci || !s || !imp) return nullptr;
+    IMP old = ci->methods.count(s) ? ci->methods[s] : nullptr;
+    ci->methods[s] = imp;
+    return old;
+}
+int ilayer_class_addIvar(Class cls, const char* name, size_t size, uint8_t alignLog2, const char*) {
+    auto it = dynClasses().find(cls);
+    if (it == dynClasses().end() || !name) return 0;
+    const uint32_t al = 1u << std::min<uint8_t>(alignLog2, 6);
+    uint32_t off = (it->second.end + al - 1) & ~(al - 1);
+    if (off + size > it->second.cap) return 0;
+    it->second.end = static_cast<uint32_t>(off + size);
+    infoOf(cls)->instanceSize = std::max<uint32_t>(infoOf(cls)->instanceSize, it->second.end);
+    dynIvars()[{cls, name}] = new DynIvar{name, off};
+    return 1;
+}
+void* ilayer_class_getInstanceVariable(Class cls, const char* name) {
+    if (!name) return nullptr;
+    for (Class c = cls; c; c = c->superclass) {
+        auto it = dynIvars().find({c, name});
+        if (it != dynIvars().end()) return it->second;
+    }
+    return nullptr;
+}
+ptrdiff_t ilayer_ivar_getOffset(void* iv) { return iv ? static_cast<ptrdiff_t>(static_cast<DynIvar*>(iv)->offset) : 0; }
+const char* ilayer_ivar_getName(void* iv) { return iv ? static_cast<DynIvar*>(iv)->name.c_str() : nullptr; }
+int ilayer_class_addProtocol(Class, void*) { return 1; }
+int ilayer_class_conformsToProtocol(Class, void*) { return 0; }
+void* ilayer_objc_getProtocol(const char*) { return nullptr; }
+void* ilayer_objc_lookUpClass(const char* name) { return name ? lookUpClass(name) : nullptr; }
+void* ilayer_class_getSuperclass(Class c) { return c ? c->superclass : nullptr; }
+const char* ilayer_sel_getName(SEL s) { return s; }
+int ilayer_class_respondsToSelector(Class c, SEL s) { return c && s && findInChain(c, s) != nullptr; }
+const char* ilayer_object_getClassName(void* o) { return o ? classNameOf(isaOf(o)).c_str() : "nil"; }
 const char* ilayer_class_getName(void* c) {
     static thread_local std::string tmp;
     tmp = classNameOf(static_cast<Class>(c));
@@ -841,6 +966,23 @@ namespace {
     X("_objc_setProperty_atomic", ilayer_objc_setProperty_atomic)                                           \
     X("_objc_setProperty_nonatomic", ilayer_objc_setProperty_nonatomic)                                     \
     X("_objc_getProperty", ilayer_objc_getProperty)                                                         \
+    X("_objc_allocateClassPair", ilayer_objc_allocateClassPair)                                             \
+    X("_objc_registerClassPair", ilayer_objc_registerClassPair)                                             \
+    X("_objc_disposeClassPair", ilayer_objc_disposeClassPair)                                               \
+    X("_class_addMethod", ilayer_class_addMethod)                                                           \
+    X("_class_replaceMethod", ilayer_class_replaceMethod)                                                   \
+    X("_class_addIvar", ilayer_class_addIvar)                                                               \
+    X("_class_getInstanceVariable", ilayer_class_getInstanceVariable)                                       \
+    X("_ivar_getOffset", ilayer_ivar_getOffset)                                                             \
+    X("_ivar_getName", ilayer_ivar_getName)                                                                 \
+    X("_class_addProtocol", ilayer_class_addProtocol)                                                       \
+    X("_class_conformsToProtocol", ilayer_class_conformsToProtocol)                                         \
+    X("_objc_getProtocol", ilayer_objc_getProtocol)                                                         \
+    X("_objc_lookUpClass", ilayer_objc_lookUpClass)                                                         \
+    X("_class_getSuperclass", ilayer_class_getSuperclass)                                                   \
+    X("_sel_getName", ilayer_sel_getName)                                                                   \
+    X("_class_respondsToSelector", ilayer_class_respondsToSelector)                                         \
+    X("_object_getClassName", ilayer_object_getClassName)                                                   \
     X("_objc_getClass", ilayer_objc_getClass)                                                               \
     X("_object_getClass", ilayer_object_getClass)                                                           \
     X("_sel_registerName", ilayer_sel_registerName)                                                         \
@@ -871,6 +1013,19 @@ void* ObjcShim::resolve(const std::string&, const std::string& symbol) {
     if (symbol == name) return reinterpret_cast<void*>(&fn);
     ILAYER_OBJC_EXPORTS(X)
 #undef X
+    {
+        static const char kRel[] = "_objc_release_x", kRet[] = "_objc_retain_x";
+        static void (*const rel[])() = {&ilayer_objc_release_x0,&ilayer_objc_release_x1,&ilayer_objc_release_x2,&ilayer_objc_release_x3,&ilayer_objc_release_x4,&ilayer_objc_release_x5,&ilayer_objc_release_x6,&ilayer_objc_release_x7,&ilayer_objc_release_x8,&ilayer_objc_release_x9,&ilayer_objc_release_x10,&ilayer_objc_release_x11,&ilayer_objc_release_x12,&ilayer_objc_release_x13,&ilayer_objc_release_x14,&ilayer_objc_release_x15,&ilayer_objc_release_x16,&ilayer_objc_release_x17,&ilayer_objc_release_x18,&ilayer_objc_release_x19,&ilayer_objc_release_x20,&ilayer_objc_release_x21,&ilayer_objc_release_x22,&ilayer_objc_release_x23,&ilayer_objc_release_x24,&ilayer_objc_release_x25,&ilayer_objc_release_x26,&ilayer_objc_release_x27,&ilayer_objc_release_x28};
+        static void (*const ret[])() = {&ilayer_objc_retain_x0,&ilayer_objc_retain_x1,&ilayer_objc_retain_x2,&ilayer_objc_retain_x3,&ilayer_objc_retain_x4,&ilayer_objc_retain_x5,&ilayer_objc_retain_x6,&ilayer_objc_retain_x7,&ilayer_objc_retain_x8,&ilayer_objc_retain_x9,&ilayer_objc_retain_x10,&ilayer_objc_retain_x11,&ilayer_objc_retain_x12,&ilayer_objc_retain_x13,&ilayer_objc_retain_x14,&ilayer_objc_retain_x15,&ilayer_objc_retain_x16,&ilayer_objc_retain_x17,&ilayer_objc_retain_x18,&ilayer_objc_retain_x19,&ilayer_objc_retain_x20,&ilayer_objc_retain_x21,&ilayer_objc_retain_x22,&ilayer_objc_retain_x23,&ilayer_objc_retain_x24,&ilayer_objc_retain_x25,&ilayer_objc_retain_x26,&ilayer_objc_retain_x27,&ilayer_objc_retain_x28};
+        for (int pass = 0; pass < 2; ++pass) {
+            const char* pre = pass ? kRet : kRel;
+            const size_t pl = std::strlen(pre);
+            if (symbol.compare(0, pl, pre) == 0 && symbol.size() > pl) {
+                const int n = std::atoi(symbol.c_str() + pl);
+                if (n >= 0 && n < 29) return reinterpret_cast<void*>(pass ? ret[n] : rel[n]);
+            }
+        }
+    }
     return detail::foundationResolve(symbol);
 }
 
@@ -1056,6 +1211,109 @@ void ilayer_objc_msgSendSuper2() { std::abort(); }
 
 #endif
 
+#if defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28\n"
+    ".p2align 4\n"
+    ".globl ilayer_objc_release_x\\r\n"
+    "ilayer_objc_release_x\\r:\n"
+    "stp x29, x30, [sp, #-16]!\n"
+    "sub sp, sp, #288\n"
+    "stp x0, x1, [sp, #0]\nstp x2, x3, [sp, #16]\nstp x4, x5, [sp, #32]\nstp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\nstp x10, x11, [sp, #80]\nstp x12, x13, [sp, #96]\nstp x14, x15, [sp, #112]\n"
+    "stp x16, x17, [sp, #128]\n"
+    "stp q0, q1, [sp, #144]\nstp q2, q3, [sp, #176]\nstp q4, q5, [sp, #208]\nstp q6, q7, [sp, #240]\n"
+    "mov x0, x\\r\n"
+    "bl ilayer_objc_release\n"
+    "ldp x0, x1, [sp, #0]\nldp x2, x3, [sp, #16]\nldp x4, x5, [sp, #32]\nldp x6, x7, [sp, #48]\n"
+    "ldp x8, x9, [sp, #64]\nldp x10, x11, [sp, #80]\nldp x12, x13, [sp, #96]\nldp x14, x15, [sp, #112]\n"
+    "ldp x16, x17, [sp, #128]\n"
+    "ldp q0, q1, [sp, #144]\nldp q2, q3, [sp, #176]\nldp q4, q5, [sp, #208]\nldp q6, q7, [sp, #240]\n"
+    "add sp, sp, #288\n"
+    "ldp x29, x30, [sp], #16\n"
+    "ret\n"
+    ".p2align 4\n"
+    ".globl ilayer_objc_retain_x\\r\n"
+    "ilayer_objc_retain_x\\r:\n"
+    "stp x29, x30, [sp, #-16]!\n"
+    "sub sp, sp, #288\n"
+    "stp x0, x1, [sp, #0]\nstp x2, x3, [sp, #16]\nstp x4, x5, [sp, #32]\nstp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\nstp x10, x11, [sp, #80]\nstp x12, x13, [sp, #96]\nstp x14, x15, [sp, #112]\n"
+    "stp x16, x17, [sp, #128]\n"
+    "stp q0, q1, [sp, #144]\nstp q2, q3, [sp, #176]\nstp q4, q5, [sp, #208]\nstp q6, q7, [sp, #240]\n"
+    "mov x0, x\\r\n"
+    "bl ilayer_objc_retain\n"
+    "ldp x0, x1, [sp, #0]\nldp x2, x3, [sp, #16]\nldp x4, x5, [sp, #32]\nldp x6, x7, [sp, #48]\n"
+    "ldp x8, x9, [sp, #64]\nldp x10, x11, [sp, #80]\nldp x12, x13, [sp, #96]\nldp x14, x15, [sp, #112]\n"
+    "ldp x16, x17, [sp, #128]\n"
+    "ldp q0, q1, [sp, #144]\nldp q2, q3, [sp, #176]\nldp q4, q5, [sp, #208]\nldp q6, q7, [sp, #240]\n"
+    "add sp, sp, #288\n"
+    "ldp x29, x30, [sp], #16\n"
+    "ret\n"
+    ".endr\n");
+#else
+extern "C" {
+void ilayer_objc_release_x0() { std::abort(); }
+void ilayer_objc_release_x1() { std::abort(); }
+void ilayer_objc_release_x2() { std::abort(); }
+void ilayer_objc_release_x3() { std::abort(); }
+void ilayer_objc_release_x4() { std::abort(); }
+void ilayer_objc_release_x5() { std::abort(); }
+void ilayer_objc_release_x6() { std::abort(); }
+void ilayer_objc_release_x7() { std::abort(); }
+void ilayer_objc_release_x8() { std::abort(); }
+void ilayer_objc_release_x9() { std::abort(); }
+void ilayer_objc_release_x10() { std::abort(); }
+void ilayer_objc_release_x11() { std::abort(); }
+void ilayer_objc_release_x12() { std::abort(); }
+void ilayer_objc_release_x13() { std::abort(); }
+void ilayer_objc_release_x14() { std::abort(); }
+void ilayer_objc_release_x15() { std::abort(); }
+void ilayer_objc_release_x16() { std::abort(); }
+void ilayer_objc_release_x17() { std::abort(); }
+void ilayer_objc_release_x18() { std::abort(); }
+void ilayer_objc_release_x19() { std::abort(); }
+void ilayer_objc_release_x20() { std::abort(); }
+void ilayer_objc_release_x21() { std::abort(); }
+void ilayer_objc_release_x22() { std::abort(); }
+void ilayer_objc_release_x23() { std::abort(); }
+void ilayer_objc_release_x24() { std::abort(); }
+void ilayer_objc_release_x25() { std::abort(); }
+void ilayer_objc_release_x26() { std::abort(); }
+void ilayer_objc_release_x27() { std::abort(); }
+void ilayer_objc_release_x28() { std::abort(); }
+void ilayer_objc_retain_x0() { std::abort(); }
+void ilayer_objc_retain_x1() { std::abort(); }
+void ilayer_objc_retain_x2() { std::abort(); }
+void ilayer_objc_retain_x3() { std::abort(); }
+void ilayer_objc_retain_x4() { std::abort(); }
+void ilayer_objc_retain_x5() { std::abort(); }
+void ilayer_objc_retain_x6() { std::abort(); }
+void ilayer_objc_retain_x7() { std::abort(); }
+void ilayer_objc_retain_x8() { std::abort(); }
+void ilayer_objc_retain_x9() { std::abort(); }
+void ilayer_objc_retain_x10() { std::abort(); }
+void ilayer_objc_retain_x11() { std::abort(); }
+void ilayer_objc_retain_x12() { std::abort(); }
+void ilayer_objc_retain_x13() { std::abort(); }
+void ilayer_objc_retain_x14() { std::abort(); }
+void ilayer_objc_retain_x15() { std::abort(); }
+void ilayer_objc_retain_x16() { std::abort(); }
+void ilayer_objc_retain_x17() { std::abort(); }
+void ilayer_objc_retain_x18() { std::abort(); }
+void ilayer_objc_retain_x19() { std::abort(); }
+void ilayer_objc_retain_x20() { std::abort(); }
+void ilayer_objc_retain_x21() { std::abort(); }
+void ilayer_objc_retain_x22() { std::abort(); }
+void ilayer_objc_retain_x23() { std::abort(); }
+void ilayer_objc_retain_x24() { std::abort(); }
+void ilayer_objc_retain_x25() { std::abort(); }
+void ilayer_objc_retain_x26() { std::abort(); }
+void ilayer_objc_retain_x27() { std::abort(); }
+void ilayer_objc_retain_x28() { std::abort(); }
+}
+#endif
 namespace ilayer::objc::detail {
 // Stores a retained object into the named ivar of a compiled class (searching up the superclass chain).
 bool setIvarByName(void* obj, const std::string& name, void* value) {

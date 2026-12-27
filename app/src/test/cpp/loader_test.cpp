@@ -536,13 +536,13 @@ void testBatch() {
     ui::setScreenPixels(1170, 2532);
     // Core Data @dynamic properties
     void* mo = tsend(csend("NSManagedObject", "alloc"), "init");
-    auto dyn = [](void* o, const char* n, void* a) {
+    auto dynp = [](void* o, const char* n, void* a) {
         objc::SEL sl = objc::registerSelector(n);
         return reinterpret_cast<void* (*)(void*, objc::SEL, void*)>(objc::detail::lookupForSendImp(o, sl))(o, sl, a);
     };
-    dyn(mo, "setBitrate:", reinterpret_cast<void*>(static_cast<intptr_t>(10000)));
-    CHECK(reinterpret_cast<intptr_t>(dyn(mo, "bitrate", nullptr)) == 10000);
-    CHECK(dyn(mo, "framerate", nullptr) == nullptr);
+    dynp(mo, "setBitrate:", reinterpret_cast<void*>(static_cast<intptr_t>(10000)));
+    CHECK(reinterpret_cast<intptr_t>(dynp(mo, "bitrate", nullptr)) == 10000);
+    CHECK(dynp(mo, "framerate", nullptr) == nullptr);
     // NSMutableString editing
     void* ms = tsend(csend("NSMutableString", "alloc"), "initWithString:", str("Hello, world"));
     struct Rng { unsigned long l, n; };
@@ -565,6 +565,24 @@ void testBatch() {
     void* cell = tsend(tsend(csend("UITableViewCell", "alloc"), "initWithStyle:reuseIdentifier:", 0l, str("x")), "self");
     CHECK(tsend(cell, "textLabel") != nullptr && tsend(cell, "contentView") == cell);
     ui::renderNow();
+    // classes built at run time (what Rust's objc crates do)
+    objc::ObjcShim shim;
+    auto alloc = reinterpret_cast<void* (*)(void*, const char*, size_t)>(shim.resolve("", "_objc_allocateClassPair"));
+    auto addIvar = reinterpret_cast<int (*)(void*, const char*, size_t, uint8_t, const char*)>(shim.resolve("", "_class_addIvar"));
+    auto getIvar = reinterpret_cast<void* (*)(void*, const char*)>(shim.resolve("", "_class_getInstanceVariable"));
+    auto ivOff = reinterpret_cast<long (*)(void*)>(shim.resolve("", "_ivar_getOffset"));
+    CHECK(alloc && addIvar && getIvar && ivOff);
+    CHECK(shim.resolve("", "_objc_release_x19") != nullptr && shim.resolve("", "_objc_retain_x0") != nullptr);
+    void* nsobj = objc::lookUpClass("NSObject");
+    CHECK(alloc(nsobj, "NSObject", 0) == nullptr);  // name taken
+    void* dync = alloc(nsobj, "DynTestClass", 0);
+    CHECK(dync != nullptr);
+    CHECK(addIvar(dync, "_state", 8, 3, "Q") == 1);
+    void* iv = getIvar(dync, "_state");
+    CHECK(iv != nullptr && ivOff(iv) >= 8);
+    void* inst = tsend(csend("DynTestClass", "alloc"), "init");
+    *reinterpret_cast<uint64_t*>(static_cast<char*>(inst) + ivOff(iv)) = 7;
+    CHECK(inst != nullptr);
 }
 
 void testCarRobust() {
