@@ -136,7 +136,7 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
     const RunResult r = runMain(*img, {path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1)});
     setLenientMissingCalls(false);
     objc::detail::setLenientMessages(false);
-    if (r.hung) (void)img.release();  // a thread is still inside the image: leak it rather than unmap it
+    if (r.hung || guestLiveThreads() > 0) (void)img.release();  // a thread is still inside the image: leak it rather than unmap it
     ui::hostReset();
     const std::string nibLog = ui::nib::takeLog();
     ui::nib::clearBundle();

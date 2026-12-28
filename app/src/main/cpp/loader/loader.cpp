@@ -778,7 +778,7 @@ std::unique_ptr<LoadedImage> loadImage(const ByteSource& src, const MachOSlice& 
             hi2 = std::max<uintptr_t>(hi2, sc.addr + sc.size);
             if (sc.name == "__thread_data") dataEnd = sc.addr + sc.size;
         }
-        if (lo2) { g_tlvInit = lo2; g_tlvInitSize = dataEnd > lo2 ? dataEnd - lo2 : 0; g_tlvTotal = hi2 - lo2; g_tlvBlock = nullptr; }
+        if (lo2) { g_tlvInit = lo2; g_tlvInitSize = dataEnd > lo2 ? dataEnd - lo2 : 0; g_tlvTotal = hi2 - lo2; g_tlvBlock = nullptr; ++g_tlvGen; }
     }
 
     // Defined symbols (for lookups such as "_main").

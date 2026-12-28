@@ -54,6 +54,7 @@ struct LoadStats {
 extern uintptr_t g_tlvInit;
 extern size_t g_tlvInitSize, g_tlvTotal;
 extern uint8_t* g_tlvBlock;
+extern unsigned g_tlvGen;
 
 struct SectionInfo {
     std::string segment;  // "__DATA"

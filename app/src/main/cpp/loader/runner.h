@@ -38,6 +38,13 @@ RunResult runMain(LoadedImage& image, const std::vector<std::string>& args);
 [[noreturn]] void guestFatal(const std::string& message);
 void guestWrite(int fd, const void* data, size_t n);
 
+// Guest threads (pthread_create in the shim). A fault, abort() or exit() on any thread ends the whole run.
+// Returns 0 or a Darwin errno. `handle` receives the host pthread_t.
+int guestThreadCreate(void* (*start)(void*), void* arg, size_t stackSize, bool detached, unsigned long* handle);
+[[noreturn]] void guestThreadExit(void* result);  // pthread_exit
+int guestLiveThreads();                           // threads still running (the image must then never be unloaded)
+bool guestIsMainThread();                         // the thread that runs main()
+
 // An interactive guest (UIApplicationMain) runs until the user stops it, so the 30 s
 // watchdog of runMain is switched off while this flag is set.
 void setGuestInteractive(bool on);

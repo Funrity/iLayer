@@ -613,6 +613,90 @@ void testBatch() {
     vfs::reset();
 }
 
+void testThreadPrimitives() {
+    // The guest's pthread blobs (mutex 64 bytes, cond 48, once 16, rwlock 200) driven from real host threads.
+    LibSystemShim shim;
+    auto fn = [&](const char* n) { void* f = shim.resolve("", n); CHECK(f != nullptr); return f; };
+    auto mlock = reinterpret_cast<int (*)(void*)>(fn("_pthread_mutex_lock"));
+    auto munlock = reinterpret_cast<int (*)(void*)>(fn("_pthread_mutex_unlock"));
+    auto mtry = reinterpret_cast<int (*)(void*)>(fn("_pthread_mutex_trylock"));
+    auto minit = reinterpret_cast<int (*)(void*, const void*)>(fn("_pthread_mutex_init"));
+    auto mattrInit = reinterpret_cast<int (*)(void*)>(fn("_pthread_mutexattr_init"));
+    auto mattrType = reinterpret_cast<int (*)(void*, int)>(fn("_pthread_mutexattr_settype"));
+    auto cwait = reinterpret_cast<int (*)(void*, void*)>(fn("_pthread_cond_wait"));
+    auto csignal = reinterpret_cast<int (*)(void*)>(fn("_pthread_cond_signal"));
+    auto once = reinterpret_cast<int (*)(void*, void (*)())>(fn("_pthread_once"));
+    auto ulock = reinterpret_cast<void (*)(void*)>(fn("_os_unfair_lock_lock"));
+    auto uunlock = reinterpret_cast<void (*)(void*)>(fn("_os_unfair_lock_unlock"));
+    auto create = reinterpret_cast<int (*)(unsigned long*, const void*, void* (*)(void*), void*)>(fn("_pthread_create"));
+    auto kcreate = reinterpret_cast<int (*)(unsigned long*, void (*)(void*))>(fn("_pthread_key_create"));
+    auto kset = reinterpret_cast<int (*)(unsigned long, const void*)>(fn("_pthread_setspecific"));
+    auto kget = reinterpret_cast<void* (*)(unsigned long)>(fn("_pthread_getspecific"));
+
+    alignas(16) unsigned char mutex[64] = {};
+    *reinterpret_cast<long*>(mutex) = 0x32AAABA7;  // PTHREAD_MUTEX_INITIALIZER
+    long counter = 0;
+    std::vector<std::thread> ts;
+    for (int i = 0; i < 4; ++i)
+        ts.emplace_back([&] {
+            for (int k = 0; k < 20000; ++k) { mlock(mutex); ++counter; munlock(mutex); }
+        });
+    for (auto& t : ts) t.join();
+    CHECK(counter == 80000);
+
+    // recursive mutex through an attribute
+    alignas(16) unsigned char rm[64] = {}, ma[16] = {};
+    mattrInit(ma);
+    mattrType(ma, 2);
+    minit(rm, ma);
+    CHECK(mlock(rm) == 0 && mlock(rm) == 0 && munlock(rm) == 0 && munlock(rm) == 0);
+    CHECK(mtry(mutex) == 0 && munlock(mutex) == 0);
+
+    // condition variable hand-over
+    alignas(16) unsigned char cond[48] = {};
+    *reinterpret_cast<long*>(cond) = 0x3CB0B1BB;
+    bool ready = false;
+    std::thread waiter([&] {
+        mlock(mutex);
+        while (!ready) cwait(cond, mutex);
+        munlock(mutex);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    mlock(mutex);
+    ready = true;
+    csignal(cond);
+    munlock(mutex);
+    waiter.join();
+    CHECK(ready);
+
+    static int onceRuns = 0;
+    alignas(16) unsigned char onceBlob[16] = {};
+    *reinterpret_cast<long*>(onceBlob) = 0x30B1BCBA;
+    std::vector<std::thread> os;
+    for (int i = 0; i < 4; ++i) os.emplace_back([&] { once(onceBlob, [] { ++onceRuns; }); });
+    for (auto& t : os) t.join();
+    CHECK(onceRuns == 1);
+
+    alignas(4) unsigned int lock = 0;
+    long c2 = 0;
+    std::vector<std::thread> us;
+    for (int i = 0; i < 4; ++i)
+        us.emplace_back([&] { for (int k = 0; k < 5000; ++k) { ulock(&lock); ++c2; uunlock(&lock); } });
+    for (auto& t : us) t.join();
+    CHECK(c2 == 20000);
+
+    unsigned long key = 0;
+    CHECK(kcreate(&key, nullptr) == 0);
+    kset(key, reinterpret_cast<void*>(0x1234));
+    void* other = reinterpret_cast<void*>(1);
+    std::thread([&] { other = kget(key); }).join();
+    CHECK(kget(key) == reinterpret_cast<void*>(0x1234) && other == nullptr);  // thread specific
+
+    // only guest threads may start guest threads; on this host there is none
+    unsigned long th = 0;
+    CHECK(create(&th, nullptr, [](void*) -> void* { return nullptr; }, nullptr) != 0);
+}
+
 void testCarRobust() {
     ui::CarCatalog c;
     std::vector<uint8_t> junk(4096);
@@ -961,6 +1045,7 @@ int main() {
     testAutoLayout();
     testWidgets();
     testBatch();
+    testThreadPrimitives();
     testCarRobust();
     testObjcRegistration();
     testSelfTest();

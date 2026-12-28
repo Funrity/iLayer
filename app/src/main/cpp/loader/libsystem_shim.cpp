@@ -153,7 +153,6 @@ int shim_rename(const char* a, const char* b) { return viaErr(vfs::rename(a, b))
 int shim_access(const char* p, int) { return viaErr(vfs::access(p)); }
 int shim_ftruncate(int fd, long len) { return viaErr(vfs::ftruncate(fd, len)); }
 int shim_ok() { return 0; }
-int shim_threadid(void*, unsigned long long* tid) { if (tid) *tid = 1; return 0; }
 char* shim_getcwd(char* buf, unsigned long n) {
     static const char kCwd[] = "/var/mobile";
     if (!buf || n < sizeof(kCwd)) { g_guestErrno = 34; return nullptr; }
@@ -303,14 +302,19 @@ int shim_toupper(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
 
 uintptr_t g_tlvInit = 0;
 size_t g_tlvInitSize = 0, g_tlvTotal = 0;
-uint8_t* g_tlvBlock = nullptr;
+uint8_t* g_tlvBlock = nullptr;  // unused: every thread has its own block
+unsigned g_tlvGen = 0;
+void registerThreadShims(std::map<std::string, void*>& m);
 struct TlvDesc { void* (*thunk)(TlvDesc*); uint64_t key; uint64_t offset; };
 static void* shim_tlv_get_addr(TlvDesc* d) {
-    if (!g_tlvBlock) {
-        g_tlvBlock = static_cast<uint8_t*>(std::calloc(1, (g_tlvTotal ? g_tlvTotal : 0) + 4096));
-        if (g_tlvInit && g_tlvInitSize) std::memcpy(g_tlvBlock, reinterpret_cast<void*>(g_tlvInit), g_tlvInitSize);
+    static thread_local uint8_t* block = nullptr;
+    static thread_local unsigned gen = ~0u;
+    if (!block || gen != g_tlvGen) {  // first use on this thread (or a new image was loaded): a fresh block from the template
+        block = static_cast<uint8_t*>(std::calloc(1, (g_tlvTotal ? g_tlvTotal : 0) + 4096));
+        if (g_tlvInit && g_tlvInitSize) std::memcpy(block, reinterpret_cast<void*>(g_tlvInit), g_tlvInitSize);
+        gen = g_tlvGen;
     }
-    return g_tlvBlock + d->offset;
+    return block + d->offset;
 }
 
 void* LibSystemShim::resolve(const std::string& library, const std::string& symbol) {
@@ -358,7 +362,6 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         m["_lstat"] = reinterpret_cast<void*>(&shim_stat);
         m["_lstat$INODE64"] = reinterpret_cast<void*>(&shim_stat);
         for (const char* n : {"_fsync", "_fdatasync", "_fcntl", "_flock", "_chmod", "_fchmod", "_utimes", "_futimes"}) m[n] = reinterpret_cast<void*>(&shim_ok);
-        m["_pthread_threadid_np"] = reinterpret_cast<void*>(&shim_threadid);
         m["_getcwd"] = reinterpret_cast<void*>(&shim_getcwd);
         m["_opendir"] = reinterpret_cast<void*>(&shim_opendir);
         m["_opendir$INODE64"] = reinterpret_cast<void*>(&shim_opendir);
@@ -370,6 +373,7 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         m["_gettimeofday"] = reinterpret_cast<void*>(&shim_gettimeofday);
         m["_memset_pattern16"] = reinterpret_cast<void*>(&shim_memset_pattern16);
         m["_perror"] = reinterpret_cast<void*>(&shim_perror);
+        registerThreadShims(m);
         m["__tlv_bootstrap"] = reinterpret_cast<void*>(&shim_tlv_get_addr);
         m["_bzero"] = reinterpret_cast<void*>(&shim_bzero);
         m["_dispatch_semaphore_create"] = reinterpret_cast<void*>(&shim_sem_create);
