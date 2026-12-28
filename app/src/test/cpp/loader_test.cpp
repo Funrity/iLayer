@@ -691,6 +691,10 @@ void testThreadPrimitives() {
     void* other = reinterpret_cast<void*>(1);
     std::thread([&] { other = kget(key); }).join();
     CHECK(kget(key) == reinterpret_cast<void*>(0x1234) && other == nullptr);  // thread specific
+    // a guest releases a lock with *_destroy; locks it never destroys keep their host object (by design)
+    reinterpret_cast<int (*)(void*)>(fn("_pthread_mutex_destroy"))(mutex);
+    reinterpret_cast<int (*)(void*)>(fn("_pthread_mutex_destroy"))(rm);
+    reinterpret_cast<int (*)(void*)>(fn("_pthread_cond_destroy"))(cond);
 
     // only guest threads may start guest threads; on this host there is none
     unsigned long th = 0;

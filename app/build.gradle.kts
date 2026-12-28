@@ -17,8 +17,8 @@ android {
         applicationId = "com.ilayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 39
-        versionName = "0.9.23"
+        versionCode = 40
+        versionName = "0.9.24"
 
         ndk {
             // Stage 0 targets real ARM64 devices only.
