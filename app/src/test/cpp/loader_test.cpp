@@ -22,6 +22,7 @@
 #include "loader/run_archive.h"
 #include "loader/loader.h"
 #include "ui/png.h"
+#include "loader/vfs.h"
 #include "ui/car.h"
 #include "loader/runner.h"
 #include "loader/selftest.h"
@@ -583,6 +584,33 @@ void testBatch() {
     void* inst = tsend(csend("DynTestClass", "alloc"), "init");
     *reinterpret_cast<uint64_t*>(static_cast<char*>(inst) + ivOff(iv)) = 7;
     CHECK(inst != nullptr);
+    // classes asked for by name are stubbed; their singleton accessors give one shared object
+    auto getClass = reinterpret_cast<void* (*)(const char*)>(shim.resolve("", "_objc_getClass"));
+    objc::detail::setLenientMessages(true);
+    void* un = getClass("UNUserNotificationCenter");
+    CHECK(un != nullptr && getClass("lowercase_thing") == nullptr);
+    void* c1 = dynp(un, "currentNotificationCenter", nullptr);
+    CHECK(c1 != nullptr && c1 == dynp(un, "currentNotificationCenter", nullptr));
+    objc::detail::setLenientMessages(false);
+    // in-memory file system
+    using namespace loader;
+    vfs::reset();
+    int fd = vfs::open("data/a.txt", 1 | 0x200);  // relative paths live in /var/mobile
+    CHECK(fd < 0);  // directory data/ was never created
+    CHECK(vfs::mkdirs("/var/mobile/data") == 0);
+    fd = vfs::open("data/a.txt", 1 | 0x200);
+    CHECK(fd >= 0 && vfs::write(fd, "hello", 5) == 5 && vfs::close(fd) == 0);
+    fd = vfs::open("/var/mobile/data/a.txt", 0);
+    char buf[8] = {};
+    CHECK(fd >= 0 && vfs::read(fd, buf, 8) == 5 && std::string(buf) == "hello");
+    char st[144];
+    CHECK(vfs::fstat(fd, st) == 0);
+    vfs::close(fd);
+    CHECK(vfs::open("/etc/passwd", 0) < 0 && vfs::open("/var/mobile/../../etc/passwd", 0) < 0);
+    CHECK(vfs::rename("/var/mobile/data/a.txt", "/tmp/b.txt") == 0 && vfs::exists("/tmp/b.txt") && !vfs::exists("/var/mobile/data/a.txt"));
+    CHECK(vfs::list("/var/mobile/data").empty() && vfs::list("/tmp").size() == 1);
+    CHECK(vfs::removeAll("/var/mobile/data") == 0 && !vfs::exists("/var/mobile/data"));
+    vfs::reset();
 }
 
 void testCarRobust() {

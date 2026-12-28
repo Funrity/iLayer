@@ -15,6 +15,8 @@
 #include <set>
 
 #include "runner.h"
+#include "vfs.h"
+#include <cstdarg>
 
 namespace ilayer::loader {
 
@@ -29,7 +31,10 @@ int shim_puts(const char* s) {
     return 1;
 }
 
+int g_guestErrno = 0;
+long shim_write(int fd, const void* buf, unsigned long n);
 long shim_write(int fd, const void* buf, unsigned long n) {
+    if (vfs::isFd(fd)) { const long r = vfs::write(fd, buf, n); if (r < 0) g_guestErrno = vfs::lastError(); return r; }
     if (fd != 1 && fd != 2) return -1;
     guestWrite(fd, buf, n);
     return static_cast<long>(n);
@@ -97,14 +102,21 @@ const char* const kPassthrough[] = {
 
 // System calls and stdio we cannot honour (Darwin structs and flag values differ, or there is no such resource):
 // they fail the way the real call would, instead of "succeeding" with 0.
-int g_guestErrno = 0;
 extern "C" {
 // Entropy: OpenSSL seeds itself by reading /dev/urandom (open, fstat, select, read, close). Only that device is
 // reachable from the guest; every other path fails.
 std::mutex g_fdMu;
 std::set<int> g_randFds;
-int shim_open(const char* path, int, ...) {
-    if (!path || (std::strcmp(path, "/dev/urandom") != 0 && std::strcmp(path, "/dev/random") != 0)) return -1;
+bool isRandFd(int fd) {
+    std::lock_guard<std::mutex> lk(g_fdMu);
+    return g_randFds.count(fd) != 0;
+}
+int shim_open(const char* path, int flags, ...) {
+    if (!path || (std::strcmp(path, "/dev/urandom") != 0 && std::strcmp(path, "/dev/random") != 0)) {
+        const int fd = vfs::open(path, flags);
+        if (fd < 0) g_guestErrno = vfs::lastError();
+        return fd;
+    }
     const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         std::lock_guard<std::mutex> lk(g_fdMu);
@@ -112,23 +124,70 @@ int shim_open(const char* path, int, ...) {
     }
     return fd;
 }
-bool isRandFd(int fd) {
-    std::lock_guard<std::mutex> lk(g_fdMu);
-    return g_randFds.count(fd) != 0;
+long shim_read(int fd, void* buf, unsigned long n) {
+    if (vfs::isFd(fd)) { const long r = vfs::read(fd, buf, n); if (r < 0) g_guestErrno = vfs::lastError(); return r; }
+    return isRandFd(fd) ? static_cast<long>(::read(fd, buf, n)) : -1;
 }
-long shim_read(int fd, void* buf, unsigned long n) { return isRandFd(fd) ? static_cast<long>(::read(fd, buf, n)) : -1; }
 int shim_fstat(int fd, void* st) {
+    if (vfs::isFd(fd)) { const int r = vfs::fstat(fd, st); if (r < 0) g_guestErrno = vfs::lastError(); return r; }
     if (!isRandFd(fd)) return -1;
     std::memset(st, 0, 144);  // sizeof(struct stat) on Darwin arm64
     return 0;
 }
 int shim_stat(const char* path, void* st) {
+    if (path && std::strcmp(path, "/dev/urandom") != 0) { const int r = vfs::stat(path, st); if (r < 0) g_guestErrno = vfs::lastError(); return r; }
     if (!path || std::strcmp(path, "/dev/urandom") != 0) return -1;
     std::memset(st, 0, 144);
     return 0;
 }
+
+// ---- the rest of the file API, served by the in-memory sandbox ----
+#define viaErr(EXPR) [&] { auto r_ = (EXPR); if (r_ < 0) g_guestErrno = vfs::lastError(); return r_; }()
+long shim_pread(int fd, void* b, unsigned long n, long off) { return viaErr(vfs::pread(fd, b, n, off)); }
+long shim_pwrite(int fd, const void* b, unsigned long n, long off) { return viaErr(vfs::pwrite(fd, b, n, off)); }
+long shim_lseek(int fd, long off, int wh) { return viaErr(vfs::lseek(fd, off, wh)); }
+int shim_mkdir(const char* p, unsigned) { return viaErr(vfs::mkdir(p)); }
+int shim_unlink(const char* p) { return viaErr(vfs::unlink(p)); }
+int shim_rmdir(const char* p) { return viaErr(vfs::rmdir(p)); }
+int shim_rename(const char* a, const char* b) { return viaErr(vfs::rename(a, b)); }
+int shim_access(const char* p, int) { return viaErr(vfs::access(p)); }
+int shim_ftruncate(int fd, long len) { return viaErr(vfs::ftruncate(fd, len)); }
+int shim_ok() { return 0; }
+int shim_threadid(void*, unsigned long long* tid) { if (tid) *tid = 1; return 0; }
+char* shim_getcwd(char* buf, unsigned long n) {
+    static const char kCwd[] = "/var/mobile";
+    if (!buf || n < sizeof(kCwd)) { g_guestErrno = 34; return nullptr; }
+    std::memcpy(buf, kCwd, sizeof(kCwd));
+    return buf;
+}
+// opendir / readdir / closedir over the sandbox. Darwin struct dirent (64-bit inodes): ino, seekoff, reclen, namlen, type, name[1024].
+struct GuestDir { std::vector<std::string> names; size_t idx = 0; alignas(8) unsigned char ent[1048]; };
+void* shim_opendir(const char* p) {
+    bool dir = false;
+    if (!vfs::exists(p, &dir) || !dir) { g_guestErrno = 2; return nullptr; }
+    auto* d = new GuestDir();
+    d->names = {".", ".."};
+    for (auto& n : vfs::list(p)) d->names.push_back(n);
+    return d;
+}
+void* shim_readdir(void* h) {
+    auto* d = static_cast<GuestDir*>(h);
+    if (!d || d->idx >= d->names.size()) return nullptr;
+    const std::string& n = d->names[d->idx++];
+    std::memset(d->ent, 0, sizeof(d->ent));
+    const uint64_t ino = d->idx;
+    std::memcpy(d->ent, &ino, 8);
+    const uint16_t reclen = sizeof(d->ent), namlen = static_cast<uint16_t>(std::min<size_t>(n.size(), 1023));
+    std::memcpy(d->ent + 16, &reclen, 2);
+    std::memcpy(d->ent + 18, &namlen, 2);
+    d->ent[20] = 0;  // DT_UNKNOWN: callers fall back to stat
+    std::memcpy(d->ent + 21, n.data(), namlen);
+    return d->ent;
+}
+int shim_closedir(void* h) { delete static_cast<GuestDir*>(h); return 0; }
 int shim_select(int, void*, void*, void*, void*) { return 1; }  // the only descriptor that can be waited on is always readable
 int shim_close(int fd) {
+    if (vfs::isFd(fd)) return vfs::close(fd);
     std::lock_guard<std::mutex> lk(g_fdMu);
     if (g_randFds.erase(fd)) ::close(fd);
     return 0;
@@ -287,6 +346,25 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         m["_fstat$INODE64"] = reinterpret_cast<void*>(&shim_fstat);
         m["_stat"] = reinterpret_cast<void*>(&shim_stat);
         m["_stat$INODE64"] = reinterpret_cast<void*>(&shim_stat);
+        m["_pread"] = reinterpret_cast<void*>(&shim_pread);
+        m["_pwrite"] = reinterpret_cast<void*>(&shim_pwrite);
+        m["_lseek"] = reinterpret_cast<void*>(&shim_lseek);
+        m["_mkdir"] = reinterpret_cast<void*>(&shim_mkdir);
+        m["_unlink"] = reinterpret_cast<void*>(&shim_unlink);
+        m["_rmdir"] = reinterpret_cast<void*>(&shim_rmdir);
+        m["_rename"] = reinterpret_cast<void*>(&shim_rename);
+        m["_access"] = reinterpret_cast<void*>(&shim_access);
+        m["_ftruncate"] = reinterpret_cast<void*>(&shim_ftruncate);
+        m["_lstat"] = reinterpret_cast<void*>(&shim_stat);
+        m["_lstat$INODE64"] = reinterpret_cast<void*>(&shim_stat);
+        for (const char* n : {"_fsync", "_fdatasync", "_fcntl", "_flock", "_chmod", "_fchmod", "_utimes", "_futimes"}) m[n] = reinterpret_cast<void*>(&shim_ok);
+        m["_pthread_threadid_np"] = reinterpret_cast<void*>(&shim_threadid);
+        m["_getcwd"] = reinterpret_cast<void*>(&shim_getcwd);
+        m["_opendir"] = reinterpret_cast<void*>(&shim_opendir);
+        m["_opendir$INODE64"] = reinterpret_cast<void*>(&shim_opendir);
+        m["_readdir"] = reinterpret_cast<void*>(&shim_readdir);
+        m["_readdir$INODE64"] = reinterpret_cast<void*>(&shim_readdir);
+        m["_closedir"] = reinterpret_cast<void*>(&shim_closedir);
         m["_select"] = reinterpret_cast<void*>(&shim_select);
         m["_close"] = reinterpret_cast<void*>(&shim_close);
         m["_gettimeofday"] = reinterpret_cast<void*>(&shim_gettimeofday);

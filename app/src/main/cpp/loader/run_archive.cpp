@@ -1,4 +1,5 @@
 #include "run_archive.h"
+#include "vfs.h"
 
 #include "../ui/ui_host.h"
 #include "../ui/nib.h"
@@ -129,6 +130,7 @@ std::string runFromArchive(int fd, const std::string& kind, const std::string& p
 
     text += "\n--- running main() (30 s limit; a UIKit app keeps running until stopped) ---\n";
     ui::hostReset();
+    vfs::reset();
     objc::detail::setLenientMessages(true);
     setLenientMissingCalls(true);  // an app run for exploration: missing functions return 0 and are listed
     const RunResult r = runMain(*img, {path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1)});

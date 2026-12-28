@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "objc_internal.h"
+#include "../loader/vfs.h"
 
 namespace ilayer::objc::detail {
 namespace {
@@ -214,7 +215,25 @@ void* data_initWithData(void* s, SEL, void* o) {
 void* data_cls_withData(void* cls, SEL, void* o) {
     return ret(data_make(static_cast<Class>(cls), o ? static_cast<Data*>(o)->bytes : nullptr, o ? static_cast<Data*>(o)->len : 0));
 }
-void* data_fromFile(void* cls, SEL, void*) { return nullptr; }
+void* data_fromFile(void* cls, SEL, void* path) {
+    const std::string p = path ? nsStringValue(path) : "";
+    const int fd = loader::vfs::open(p.c_str(), 0);
+    if (fd < 0) return nullptr;
+    std::string all;
+    char buf[65536];
+    for (long r; (r = loader::vfs::read(fd, buf, sizeof(buf))) > 0;) all.append(buf, static_cast<size_t>(r));
+    loader::vfs::close(fd);
+    return ret(data_make(static_cast<Class>(cls), all.data(), all.size()));
+}
+int data_writeToFile(void* s, SEL, void* path, uint32_t) {
+    const std::string p = path ? nsStringValue(path) : "";
+    const int fd = loader::vfs::open(p.c_str(), 1 | 0x200 | 0x400);
+    if (fd < 0) return 0;
+    Data* d = static_cast<Data*>(s);
+    const long w = loader::vfs::write(fd, d->bytes, d->len);
+    loader::vfs::close(fd);
+    return w == static_cast<long>(d->len);
+}
 struct Rng { uint64_t location, length; };
 void* data_subdata(void* s, SEL, Rng r) {
     Data* d = static_cast<Data*>(s);
@@ -299,6 +318,7 @@ void initFoundationExtra() {
     addNativeClassMethod(gData, "dataWithContentsOfFile:", P(data_fromFile));
     addNativeClassMethod(gData, "dataWithContentsOfURL:", P(data_fromFile));
     addNativeMethod(gData, "initWithData:", P(data_initWithData));
+    addNativeMethod(gData, "writeToFile:atomically:", P(data_writeToFile));
     addNativeMethod(gData, "subdataWithRange:", P(data_subdata));
     Class mdata = defineNativeClass("NSMutableData", gData, sizeof(Data));
     addNativeClassMethod(mdata, "data", P(data_data));

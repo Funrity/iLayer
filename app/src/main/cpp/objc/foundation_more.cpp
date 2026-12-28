@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "objc_internal.h"
+#include "../loader/vfs.h"
 
 namespace ilayer::objc::detail {
 namespace {
@@ -159,7 +160,33 @@ void* fm_default(void* cls, SEL) {
     if (!f) f = allocInstance(static_cast<Class>(cls));
     return f;
 }
-int fm_no(void*, SEL, void*) { return 0; }
+int fm_no(void*, SEL, void* path) { return path && loader::vfs::exists(nsStringValue(path).c_str()); }
+int fm_existsDir(void*, SEL, void* path, uint8_t* isDir) {
+    bool d = false;
+    const bool e = path && loader::vfs::exists(nsStringValue(path).c_str(), &d);
+    if (isDir) *isDir = d;
+    return e;
+}
+int fm_rw(void*, SEL, void* path) { return path && loader::vfs::exists(nsStringValue(path).c_str()); }
+int fm_createFile(void*, SEL, void* path, void* data, void*) {
+    const std::string p = path ? nsStringValue(path) : "";
+    const int fd = loader::vfs::open(p.c_str(), 1 | 0x200 | 0x400);
+    if (fd < 0) return 0;
+    if (data) loader::vfs::write(fd, send<const void*>(data, "bytes"), send<unsigned long>(data, "length"));
+    loader::vfs::close(fd);
+    return 1;
+}
+int fm_remove(void*, SEL, void* path, void*) { return path && loader::vfs::removeAll(nsStringValue(path).c_str()) == 0; }
+int fm_createDir2(void*, SEL, void* path, uint32_t inter, void*, void*) {
+    if (!path) return 0;
+    const std::string p = nsStringValue(path);
+    return (inter ? loader::vfs::mkdirs(p.c_str()) : loader::vfs::mkdir(p.c_str())) == 0 || loader::vfs::exists(p.c_str());
+}
+void* fm_list(void*, SEL, void* path, void*) {
+    std::vector<void*> items;
+    if (path) for (auto& n : loader::vfs::list(nsStringValue(path).c_str())) items.push_back(nsStringMake(n));
+    return nsArrayMake(items);
+}
 int fm_yes2(void*, SEL, void*, void*) { return 1; }
 int fm_createDir(void*, SEL, void*, uint32_t, void*, void*) { return 1; }
 void* fm_emptyArray(void*, SEL, void*, void*) { return nsArrayMake({}); }
@@ -360,9 +387,13 @@ void initFoundationMore() {
     gFm = defineNativeClass("NSFileManager", nso, sizeof(Lock));
     addNativeClassMethod(gFm, "defaultManager", P(fm_default));
     addNativeMethod(gFm, "fileExistsAtPath:", P(fm_no));
-    addNativeMethod(gFm, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", P(fm_createDir));
-    addNativeMethod(gFm, "removeItemAtPath:error:", P(fm_yes2));
-    addNativeMethod(gFm, "contentsOfDirectoryAtPath:error:", P(fm_emptyArray));
+    addNativeMethod(gFm, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", P(fm_createDir2));
+    addNativeMethod(gFm, "fileExistsAtPath:isDirectory:", P(fm_existsDir));
+    addNativeMethod(gFm, "isReadableFileAtPath:", P(fm_rw));
+    addNativeMethod(gFm, "isWritableFileAtPath:", P(fm_rw));
+    addNativeMethod(gFm, "createFileAtPath:contents:attributes:", P(fm_createFile));
+    addNativeMethod(gFm, "removeItemAtPath:error:", P(fm_remove));
+    addNativeMethod(gFm, "contentsOfDirectoryAtPath:error:", P(fm_list));
     addNativeMethod(gFm, "URLsForDirectory:inDomains:", P(fm_urls));
 }
 
@@ -378,11 +409,21 @@ void* foundationMoreResolve(const std::string& s) {
     if (s == "_CFDictionarySetValue") return P(ilayer_CFDictionarySetValue);
     if (s == "_CFArrayGetValueAtIndex") return P(ilayer_CFArrayGetValueAtIndex);
     if (s == "_CFArrayGetCount") return P(ilayer_CFArrayGetCount);
+    if (s == "_UIScrollViewDecelerationRateNormal" || s == "_UIScrollViewDecelerationRateFast") {
+        static double* slots[2] = {new double(0.998), new double(0.99)};
+        return slots[s == "_UIScrollViewDecelerationRateFast"];
+    }
+    if (s == "_SecItemAdd" || s == "_SecItemUpdate" || s == "_SecItemDelete" || s == "_SecItemCopyMatching")
+        return P(+[](void*, void*) -> int { return -25300; });  // errSecItemNotFound: an empty keychain
+    if (s == "_SecCopyErrorMessageString") return P(+[](int, void*) { return nsStringMake("keychain unavailable"); });
     // string constants: NSFontAttributeName, UIApplicationWillResignActiveNotification, ...
     if (s.size() > 3 && s[0] == '_' && (std::isupper(static_cast<unsigned char>(s[1])) != 0) &&
         (endsWith(s, "Notification") || endsWith(s, "Key") || endsWith(s, "AttributeName") || endsWith(s, "Option") ||
          endsWith(s, "Options") || endsWith(s, "StoreType") || endsWith(s, "Category") || endsWith(s, "Mode") ||
-         endsWith(s, "Name") || endsWith(s, "Domain") || endsWith(s, "Style"))) {
+         endsWith(s, "Name") || endsWith(s, "Domain") || endsWith(s, "Style") || endsWith(s, "URLString") ||
+         s.rfind("_UIFontTextStyle", 0) == 0 || s.rfind("_kSec", 0) == 0 || s.rfind("_kCFProxy", 0) == 0 || s.rfind("_AVMediaType", 0) == 0 ||
+         s.rfind("_AVMetadataObjectType", 0) == 0 || s.rfind("_AVLayerVideoGravity", 0) == 0 || s.rfind("_UIWindowSceneSessionRole", 0) == 0 ||
+         s.rfind("_NSFile", 0) == 0 || s.rfind("_UN", 0) == 0)) {
         auto& m = constSlots();
         auto it = m.find(s);
         if (it == m.end()) {

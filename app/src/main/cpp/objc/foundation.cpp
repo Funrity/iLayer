@@ -857,7 +857,13 @@ int ilayer_fprintf_impl(void* file, const char* fmt, const uint64_t* va) {  // e
 }
 void* ilayer_NSStringFromClass(void* cls) { return cls ? retStr(classNameOf(static_cast<Class>(cls))) : nullptr; }
 void ilayer_objc_enumerationMutation(void*) { loader::guestFatal("Collection was mutated while being enumerated."); }
-void* ilayer_NSClassFromString(void* name) { return name ? lookUpClass(sv(name)) : nullptr; }
+Class lookUpOrStubName(const std::string& n) {
+    if (Class c = lookUpClass(n)) return c;
+    if (n.size() < 4 || !std::isupper(static_cast<unsigned char>(n[0])) || !std::isupper(static_cast<unsigned char>(n[1]))) return nullptr;
+    for (char ch : n) if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_') return nullptr;
+    return makeStubClass(n);
+}
+void* ilayer_NSClassFromString(void* name) { return name ? static_cast<void*>(lookUpOrStubName(sv(name))) : nullptr; }
 }
 
 // ------------------------------------------------------------------- blocks --

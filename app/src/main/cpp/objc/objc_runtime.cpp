@@ -205,7 +205,26 @@ extern "C" void* ilayer_objc_unrecognized(void* self, SEL s, void* a0) {
     if (g_lenientLog.size() < 500) g_lenientLog.emplace_back(d, 1);
     return nullptr;
 }
-extern "C" void* ilayer_objc_nilreturn(void*, SEL) { return nullptr; }
+// Singleton accessors of stub classes (+[UNUserNotificationCenter currentNotificationCenter], +sharedInstance, ...)
+// return one shared instance, so that code which unwraps the result goes on.
+void* stubSingleton(void* self, SEL s) {
+    if (!s || !self) return nullptr;
+    const ClassInfo* meta = infoOf(isaOf(self));
+    const ClassInfo* ci = infoOf(static_cast<Class>(self));
+    if (!(meta && meta->meta && ci && ci->stub)) return nullptr;
+    const std::string n = s;
+    static const char* const kPre[] = {"current", "shared", "default", "main", "standard", "global", "instance"};
+    if (n.find(':') != std::string::npos) return nullptr;
+    bool pre = false;
+    for (const char* p : kPre) if (n.compare(0, std::strlen(p), p) == 0) pre = true;
+    if (!pre) return nullptr;
+    static std::map<void*, void*> inst;
+    std::lock_guard<std::mutex> lk(g_lenientMu);
+    auto it = inst.find(self);
+    if (it == inst.end()) it = inst.emplace(self, detail::allocInstance(static_cast<Class>(self))).first;
+    return it->second;
+}
+extern "C" void* ilayer_objc_nilreturn(void* self, SEL s) { return stubSingleton(self, s); }
 std::vector<std::string> g_stubbedClasses;
 
 // --------------------------------------------------------------- lookups --
@@ -488,7 +507,18 @@ void* ilayer_objc_getProperty(void* self, SEL, ptrdiff_t offset, int) {
     return autoreleaseObject(retainObject(v));
 }
 
-void* ilayer_objc_getClass(const char* name) { return name ? lookUpClass(name) : nullptr; }
+// A class asked for by name that this runtime does not know is handed out as a stub when it looks like a framework
+// class (two capital letters, e.g. UNUserNotificationCenter): Rust and Swift code panics on nil here, a stub lets it go on.
+Class lookUpOrStub(const char* name) {
+    if (!name) return nullptr;
+    if (Class c = lookUpClass(name)) return c;
+    const size_t n = std::strlen(name);
+    if (n < 4 || !std::isupper(static_cast<unsigned char>(name[0])) || !std::isupper(static_cast<unsigned char>(name[1]))) return nullptr;
+    for (size_t i = 0; i < n; ++i)
+        if (!std::isalnum(static_cast<unsigned char>(name[i])) && name[i] != '_') return nullptr;
+    return detail::makeStubClass(name);
+}
+void* ilayer_objc_getClass(const char* name) { return lookUpOrStub(name); }
 void* ilayer_object_getClass(void* o) { return isaOf(o); }
 SEL ilayer_sel_registerName(const char* n) { return registerSelector(n); }
 
@@ -552,7 +582,7 @@ const char* ilayer_ivar_getName(void* iv) { return iv ? static_cast<DynIvar*>(iv
 int ilayer_class_addProtocol(Class, void*) { return 1; }
 int ilayer_class_conformsToProtocol(Class, void*) { return 0; }
 void* ilayer_objc_getProtocol(const char*) { return nullptr; }
-void* ilayer_objc_lookUpClass(const char* name) { return name ? lookUpClass(name) : nullptr; }
+void* ilayer_objc_lookUpClass(const char* name) { return lookUpOrStub(name); }
 void* ilayer_class_getSuperclass(Class c) { return c ? c->superclass : nullptr; }
 const char* ilayer_sel_getName(SEL s) { return s; }
 int ilayer_class_respondsToSelector(Class c, SEL s) { return c && s && findInChain(c, s) != nullptr; }
