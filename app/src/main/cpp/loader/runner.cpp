@@ -33,6 +33,8 @@ void setLenientMissingCalls(bool on) { g_lenient.store(on); }
 
 #if ILAYER_CAN_EXECUTE
 
+extern "C" void* ilayer_lenient_placeholder();  // objc/objc_runtime.cpp
+
 namespace {
 
 struct GuestCtx {
@@ -114,7 +116,11 @@ void onSignal(int sig, siginfo_t* info, void* ucv) {
             ++root->lenientCalls;
         }
         ucontext_t* wuc = static_cast<ucontext_t*>(ucv);  // behave like a function that returned 0
-        wuc->uc_mcontext.regs[0] = 0;
+        // A missing Create/Copy function of a Core* framework returns an object: hand out a placeholder, because
+        // bindings (objc2, Swift) treat a null result there as a bug and abort.
+        const bool objectResult = (name.rfind("_CT", 0) == 0 || name.rfind("_CG", 0) == 0 || name.rfind("_CF", 0) == 0) &&
+                                  (name.find("Create") != std::string::npos || name.find("Copy") != std::string::npos);
+        wuc->uc_mcontext.regs[0] = objectResult ? reinterpret_cast<uint64_t>(ilayer_lenient_placeholder()) : 0;
         wuc->uc_mcontext.pc = wuc->uc_mcontext.regs[30];
         return;
     }

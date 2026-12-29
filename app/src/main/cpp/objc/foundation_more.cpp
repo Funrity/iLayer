@@ -425,6 +425,9 @@ void* foundationMoreResolve(const std::string& s) {
     if (s == "_NSTemporaryDirectory") return P(ilayer_NSTemporaryDirectory);
     if (s == "_CFRetain") return P(ilayer_CFRetain);
     if (s == "_CFRelease") return P(ilayer_CFRelease);
+    if (s == "_CTFontManagerRegisterFontsForURL" || s == "_CTFontManagerRegisterFontsForURLs" || s == "_CTFontManagerRegisterGraphicsFont" ||
+        s == "_CTFontManagerUnregisterFontsForURL" || s == "_CTFontManagerUnregisterGraphicsFont" || s == "_CTFontManagerRegisterFontURLs")
+        return P(+[](void*, int, void*) -> int { return 1; });  // "registered"
     if (s == "_CFDictionaryCreate") return P(ilayer_CFDictionaryCreate);
     if (s == "_CFDictionaryCreateMutable") return P(ilayer_CFDictionaryCreateMutable);
     if (s == "_CFArrayCreate") return P(ilayer_CFArrayCreate);

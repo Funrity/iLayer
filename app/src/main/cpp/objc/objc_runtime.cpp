@@ -521,6 +521,11 @@ Class lookUpOrStub(const char* name) {
 void* ilayer_objc_getClass(const char* name) { return lookUpOrStub(name); }
 void* ilayer_object_getClass(void* o) { return isaOf(o); }
 SEL ilayer_sel_registerName(const char* n) { return registerSelector(n); }
+// The object returned by missing Create/Copy functions of Core* frameworks: a stub instance that answers every message with nil.
+void* ilayer_lenient_placeholder() {
+    static void* p = detail::allocInstance(detail::makeStubClass("__LenientPlaceholder"));
+    return p;
+}
 
 // ---- classes built at run time (Rust's objc crates, plugins): allocateClassPair + addMethod/addIvar ----
 struct DynIvar { std::string name; uint32_t offset; };

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -734,6 +735,11 @@ const char* n_gai_strerror(int e) {
 int n_inet_pton(int af, const char* src, void* dst) { return inet_pton(toLinuxFamily(af), src, dst); }
 const char* n_inet_ntop(int af, const void* src, char* dst, unsigned size) { return inet_ntop(toLinuxFamily(af), src, dst, size); }
 
+int n_strerror_r(int e, char* buf, unsigned long n) {  // Darwin: returns 0 and fills the buffer
+    if (buf && n) std::snprintf(buf, n, "error %d", e);
+    return 0;
+}
+
 int n_ccrandom(void* buf, unsigned long n) {  // CCRandomGenerateBytes: 0 = kCCSuccess
     arc4random_buf(buf, n);
     return 0;
@@ -805,6 +811,7 @@ void registerNetShims(std::map<std::string, void*>& m) {
     m["_inet_pton"] = P(&n_inet_pton);
     m["_inet_ntop"] = P(&n_inet_ntop);
     m["_CCRandomGenerateBytes"] = P(&n_ccrandom);
+    m["_strerror_r"] = P(&n_strerror_r);
 }
 
 }  // namespace ilayer::loader
