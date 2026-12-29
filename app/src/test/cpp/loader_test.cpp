@@ -701,6 +701,59 @@ void testThreadPrimitives() {
     CHECK(create(&th, nullptr, [](void*) -> void* { return nullptr; }, nullptr) != 0);
 }
 
+void testNet() {
+    // sockets, pipes and the kqueue emulation, driven through the shim like guest code would
+    LibSystemShim shim;
+    auto fn = [&](const char* n) { void* f = shim.resolve("", n); CHECK(f != nullptr); return f; };
+    auto socketpair = reinterpret_cast<int (*)(int, int, int, int*)>(fn("_socketpair"));
+    auto kqueue = reinterpret_cast<int (*)()>(fn("_kqueue"));
+    struct KE { uintptr_t ident; int16_t filter; uint16_t flags; uint32_t fflags; intptr_t data; void* udata; };
+    auto kevent = reinterpret_cast<int (*)(int, const KE*, int, KE*, int, const timespec*)>(fn("_kevent"));
+    auto wr = reinterpret_cast<long (*)(int, const void*, unsigned long)>(fn("_write"));
+    auto rd = reinterpret_cast<long (*)(int, void*, unsigned long)>(fn("_read"));
+    auto cl = reinterpret_cast<int (*)(int)>(fn("_close"));
+    auto fcntl = reinterpret_cast<int (*)(int, int, long)>(fn("_fcntl"));
+    auto pton = reinterpret_cast<int (*)(int, const char*, void*)>(fn("_inet_pton"));
+    auto gai = reinterpret_cast<int (*)(const char*, const char*, const void*, void**)>(fn("_getaddrinfo"));
+    auto freeai = reinterpret_cast<void (*)(void*)>(fn("_freeaddrinfo"));
+
+    int sv[2] = {-1, -1};
+    CHECK(socketpair(1, 1, 0, sv) == 0 && sv[0] >= 0 && sv[1] >= 0);
+    CHECK((fcntl(sv[0], 4, 4) == 0) && (fcntl(sv[0], 3, 0) & 4));  // O_NONBLOCK uses Darwin's value
+    char b[8];
+    CHECK(rd(sv[0], b, 8) == -1);  // nothing to read yet: EAGAIN (35 on Darwin)
+
+    const int kq = kqueue();
+    CHECK(kq >= 0);
+    KE add{static_cast<uintptr_t>(sv[0]), -1, 1 | 0x20, 0, 0, reinterpret_cast<void*>(0x77)};  // EVFILT_READ, EV_ADD|EV_CLEAR
+    KE out[4] = {};
+    timespec zero{0, 0};
+    CHECK(kevent(kq, &add, 1, out, 4, &zero) == 0);          // registered, nothing ready
+    CHECK(wr(sv[1], "hi", 2) == 2);
+    const int n = kevent(kq, nullptr, 0, out, 4, nullptr);
+    CHECK(n == 1 && out[0].ident == static_cast<uintptr_t>(sv[0]) && out[0].filter == -1 && out[0].udata == reinterpret_cast<void*>(0x77) && out[0].data == 2);
+    CHECK(rd(sv[0], b, 8) == 2 && std::memcmp(b, "hi", 2) == 0);
+    // user events (the waker of an event loop)
+    KE user{9, -10, 1 | 0x20, 0, 0, nullptr};  // EVFILT_USER, EV_ADD|EV_CLEAR
+    CHECK(kevent(kq, &user, 1, out, 4, &zero) == 0);
+    KE trig{9, -10, 0, 0x01000000, 0, nullptr};  // NOTE_TRIGGER
+    CHECK(kevent(kq, &trig, 1, out, 4, nullptr) == 1 && out[0].filter == -10 && out[0].ident == 9);
+    // a timer
+    KE tm{5, -7, 1 | 0x10, 0, 20, reinterpret_cast<void*>(0x55)};  // 20 ms one-shot
+    CHECK(kevent(kq, &tm, 1, out, 4, nullptr) == 1 && out[0].filter == -7 && out[0].udata == reinterpret_cast<void*>(0x55));
+    CHECK(cl(sv[0]) == 0 && cl(sv[1]) == 0 && cl(kq) == 0);
+
+    // address and name conversion: AF_INET6 is 30 on Darwin
+    unsigned char a6[16] = {};
+    CHECK(pton(30, "::1", a6) == 1 && a6[15] == 1);
+    void* res = nullptr;
+    CHECK(gai("127.0.0.1", "80", nullptr, &res) == 0 && res != nullptr);
+    struct DAI { int fl, fam, st, pr; unsigned len; char* canon; void* addr; DAI* next; };
+    const DAI* ai = static_cast<DAI*>(res);
+    CHECK(ai->fam == 2 && ai->len == 16 && static_cast<unsigned char*>(ai->addr)[0] == 16 && static_cast<unsigned char*>(ai->addr)[1] == 2);
+    freeai(res);
+}
+
 void testCarRobust() {
     ui::CarCatalog c;
     std::vector<uint8_t> junk(4096);
@@ -1050,6 +1103,7 @@ int main() {
     testWidgets();
     testBatch();
     testThreadPrimitives();
+    testNet();
     testCarRobust();
     testObjcRegistration();
     testSelfTest();

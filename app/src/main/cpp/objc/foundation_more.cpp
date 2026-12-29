@@ -213,6 +213,26 @@ void* ilayer_NSUserName() { return nsStringMake("mobile"); }
 void* ilayer_NSTemporaryDirectory() { return nsStringMake("/tmp/"); }
 void* ilayer_CFRetain(void* o) { return o ? retainObj(o) : nullptr; }
 void ilayer_CFRelease(void* o) { if (o) releaseObj(o); }
+void* ilayer_CFDictionaryCreate(void*, void** keys, void** values, long n, const void*, const void*) {
+    void* d = send<void*>(send<void*>(lookUpClass("NSMutableDictionary"), "alloc"), "init");
+    for (long i = 0; i < n && keys && values; ++i) send(d, "setObject:forKey:", values[i], keys[i]);
+    return d;
+}
+void* ilayer_CFDictionaryCreateMutable(void*, long, const void*, const void*) {
+    return send<void*>(send<void*>(lookUpClass("NSMutableDictionary"), "alloc"), "init");
+}
+void* ilayer_CFArrayCreate(void*, void** values, long n, const void*) {
+    void* a = send<void*>(send<void*>(lookUpClass("NSMutableArray"), "alloc"), "init");
+    for (long i = 0; i < n && values; ++i) send(a, "addObject:", values[i]);
+    return a;
+}
+void* ilayer_CFArrayCreateMutable(void*, long, const void*) {
+    return send<void*>(send<void*>(lookUpClass("NSMutableArray"), "alloc"), "init");
+}
+void ilayer_CFArrayAppendValue(void* a, void* v) { if (a) send(a, "addObject:", v); }
+void* ilayer_CFDataCreate(void*, const void* bytes, long n) {
+    return send<void*>(lookUpClass("NSData"), "dataWithBytes:length:", bytes, static_cast<unsigned long>(n));
+}
 void* ilayer_CFDictionaryGetValue(void* d, void* k) { return d ? send<void*>(d, "objectForKey:", k) : nullptr; }
 void ilayer_CFDictionarySetValue(void* d, void* k, void* v) { if (d) send(d, "setObject:forKey:", v, k); }
 void* ilayer_CFArrayGetValueAtIndex(void* a, long i) { return a ? send<void*>(a, "objectAtIndex:", static_cast<unsigned long>(i)) : nullptr; }
@@ -405,6 +425,12 @@ void* foundationMoreResolve(const std::string& s) {
     if (s == "_NSTemporaryDirectory") return P(ilayer_NSTemporaryDirectory);
     if (s == "_CFRetain") return P(ilayer_CFRetain);
     if (s == "_CFRelease") return P(ilayer_CFRelease);
+    if (s == "_CFDictionaryCreate") return P(ilayer_CFDictionaryCreate);
+    if (s == "_CFDictionaryCreateMutable") return P(ilayer_CFDictionaryCreateMutable);
+    if (s == "_CFArrayCreate") return P(ilayer_CFArrayCreate);
+    if (s == "_CFArrayCreateMutable") return P(ilayer_CFArrayCreateMutable);
+    if (s == "_CFArrayAppendValue") return P(ilayer_CFArrayAppendValue);
+    if (s == "_CFDataCreate") return P(ilayer_CFDataCreate);
     if (s == "_CFDictionaryGetValue") return P(ilayer_CFDictionaryGetValue);
     if (s == "_CFDictionarySetValue") return P(ilayer_CFDictionarySetValue);
     if (s == "_CFArrayGetValueAtIndex") return P(ilayer_CFArrayGetValueAtIndex);

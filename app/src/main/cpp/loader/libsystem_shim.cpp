@@ -16,6 +16,7 @@
 
 #include "runner.h"
 #include "vfs.h"
+#include "net.h"
 #include <cstdarg>
 
 namespace ilayer::loader {
@@ -31,9 +32,10 @@ int shim_puts(const char* s) {
     return 1;
 }
 
-int g_guestErrno = 0;
+thread_local int g_guestErrno = 0;
 long shim_write(int fd, const void* buf, unsigned long n);
 long shim_write(int fd, const void* buf, unsigned long n) {
+    if (netIsHostFd(fd)) return netWrite(fd, buf, n);
     if (vfs::isFd(fd)) { const long r = vfs::write(fd, buf, n); if (r < 0) g_guestErrno = vfs::lastError(); return r; }
     if (fd != 1 && fd != 2) return -1;
     guestWrite(fd, buf, n);
@@ -125,10 +127,12 @@ int shim_open(const char* path, int flags, ...) {
     return fd;
 }
 long shim_read(int fd, void* buf, unsigned long n) {
+    if (netIsHostFd(fd)) return netRead(fd, buf, n);
     if (vfs::isFd(fd)) { const long r = vfs::read(fd, buf, n); if (r < 0) g_guestErrno = vfs::lastError(); return r; }
     return isRandFd(fd) ? static_cast<long>(::read(fd, buf, n)) : -1;
 }
 int shim_fstat(int fd, void* st) {
+    if (netIsHostFd(fd)) { std::memset(st, 0, 144); const uint16_t mode = 0xC000 | 0600; std::memcpy(static_cast<char*>(st) + 4, &mode, 2); return 0; }
     if (vfs::isFd(fd)) { const int r = vfs::fstat(fd, st); if (r < 0) g_guestErrno = vfs::lastError(); return r; }
     if (!isRandFd(fd)) return -1;
     std::memset(st, 0, 144);  // sizeof(struct stat) on Darwin arm64
@@ -186,6 +190,7 @@ void* shim_readdir(void* h) {
 int shim_closedir(void* h) { delete static_cast<GuestDir*>(h); return 0; }
 int shim_select(int, void*, void*, void*, void*) { return 1; }  // the only descriptor that can be waited on is always readable
 int shim_close(int fd) {
+    if (netIsHostFd(fd)) return netClose(fd);
     if (vfs::isFd(fd)) return vfs::close(fd);
     std::lock_guard<std::mutex> lk(g_fdMu);
     if (g_randFds.erase(fd)) ::close(fd);
@@ -374,6 +379,7 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         m["_memset_pattern16"] = reinterpret_cast<void*>(&shim_memset_pattern16);
         m["_perror"] = reinterpret_cast<void*>(&shim_perror);
         registerThreadShims(m);
+        registerNetShims(m);
         m["__tlv_bootstrap"] = reinterpret_cast<void*>(&shim_tlv_get_addr);
         m["_bzero"] = reinterpret_cast<void*>(&shim_bzero);
         m["_dispatch_semaphore_create"] = reinterpret_cast<void*>(&shim_sem_create);
@@ -388,6 +394,8 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
             if (symbol.compare(1, std::string::npos, name) == 0) return dlsym(RTLD_DEFAULT, name);
     return nullptr;
 }
+
+int* guestErrnoPtr() { return &g_guestErrno; }
 
 std::vector<std::string> LibSystemShim::providedSymbols() {
     std::vector<std::string> v;
