@@ -18,6 +18,7 @@
 #include "vfs.h"
 #include "net.h"
 #include "cxx_shim.h"
+#include "images.h"
 #include <cstdarg>
 
 namespace ilayer::loader {
@@ -382,6 +383,7 @@ void* LibSystemShim::resolve(const std::string& library, const std::string& symb
         registerThreadShims(m);
         registerNetShims(m);
         registerCxxShims(m);
+        registerDyldShims(m);
         m["__tlv_bootstrap"] = reinterpret_cast<void*>(&shim_tlv_get_addr);
         m["_bzero"] = reinterpret_cast<void*>(&shim_bzero);
         m["_dispatch_semaphore_create"] = reinterpret_cast<void*>(&shim_sem_create);

@@ -202,7 +202,9 @@ void analyzeIpa(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx) 
         det->allImportedFunctions.clear();
         det->allImportedClasses.clear();
         if (det->hasSwift) {
-            std::string v = std::to_string(det->swiftTypeCount) + " types, " + std::to_string(det->swiftProtocolCount) + " protocols; ";
+            std::string v = (det->swiftTypeCount == 0 && det->swiftProtocolCount == 0)
+                                ? std::string("pre-Swift 5 metadata layout (types are not counted); ")
+                                : std::to_string(det->swiftTypeCount) + " types, " + std::to_string(det->swiftProtocolCount) + " protocols; ";
             if (!swiftBundled.empty()) {
                 v += "Swift libraries are bundled in the app (" + std::to_string(swiftBundled.size()) + " files)";
                 r.info("This is a Swift app that carries its own Swift runtime (libswiftCore.dylib and friends). iLayer can try to load those libraries; Swift support is experimental.");

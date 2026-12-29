@@ -97,6 +97,8 @@ public:
     void addUnloadCallback(std::function<void()> fn) { unload_.push_back(std::move(fn)); }
     // Runs on the guest thread right before main (for example Objective-C +load).
     void addStartupHook(std::function<void()> fn) { startup_.push_back(std::move(fn)); }
+    // Same, but before the hooks added so far (initializers of the libraries this program depends on).
+    void addStartupHookFirst(std::function<void()> fn) { startup_.insert(startup_.begin(), std::move(fn)); }
     void runStartupHooks() const { for (const auto& f : startup_) f(); }
 
     // Address of a defined symbol (e.g. "_main", "_gptr"), or nullptr.
@@ -105,6 +107,8 @@ public:
     // Describes an address for crash reports: "unresolved import _foo",
     // "image+0x1234" or "" when it is not inside this image.
     std::string describeAddress(uintptr_t addr) const;
+    // Same, but only for addresses inside this image (no lookup in other images).
+    std::string describeOwn(uintptr_t addr) const;
 
 private:
     friend std::unique_ptr<LoadedImage> loadImage(const analysis::ByteSource&, const analysis::MachOSlice&, SymbolResolver&, std::string*, FixupHook);

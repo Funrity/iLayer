@@ -1,4 +1,5 @@
 #include "loader.h"
+#include "images.h"
 
 #include "pac_patch.h"
 
@@ -554,6 +555,11 @@ void* LoadedImage::findSymbol(const std::string& name) const {
 }
 
 std::string LoadedImage::describeAddress(uintptr_t addr) const {
+    std::string own = describeOwn(addr);
+    return own.empty() ? describeInOtherImage(this, addr) : own;
+}
+
+std::string LoadedImage::describeOwn(uintptr_t addr) const {
     if (trapBase_ && addr >= trapBase_ && addr < trapBase_ + trapLen_) {
         const size_t i = (addr - trapBase_) / kTrapStride;
         if (i < unresolved_.size()) return "unresolved import " + unresolved_[i].symbol +

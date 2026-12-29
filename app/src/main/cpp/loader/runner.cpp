@@ -22,6 +22,9 @@
 namespace ilayer::loader {
 
 namespace {
+
+// A describeAddress() result that names a place in some image (as opposed to a trap or a data slot).
+bool isCodeLoc(const std::string& d) { return !d.empty() && d.rfind("unresolved import", 0) != 0 && d.rfind("data import", 0) != 0; }
 std::atomic<bool> g_interactive{false};
 std::atomic<bool> g_lenient{false};
 std::atomic<int> g_watchdogSec{30};
@@ -124,12 +127,12 @@ void onSignal(int sig, siginfo_t* info, void* ucv) {
         wuc->uc_mcontext.pc = wuc->uc_mcontext.regs[30];
         return;
     }
-    if (why.empty() || why.rfind("image+", 0) == 0) {
+    if (why.empty() || isCodeLoc(why)) {
         const std::string w2 = ctx->image->describeAddress(addr);
         if (!w2.empty() && (why.empty() || w2.rfind("unresolved", 0) == 0)) why = w2;
     }
     if (!why.empty()) msg += ": " + why;
-    if (const std::string l = ctx->image->describeAddress(lr); !l.empty() && l.rfind("image+", 0) == 0) msg += " (called from " + l + ")";
+    if (const std::string l = ctx->image->describeAddress(lr); !l.empty() && isCodeLoc(l)) msg += " (called from " + l + ")";
     {   // frame-pointer walk: where in the program were we?
         std::string trace;
         int shown = 0;
@@ -138,7 +141,7 @@ void onSignal(int sig, siginfo_t* info, void* ucv) {
             const uintptr_t ret = reinterpret_cast<const uintptr_t*>(fp)[1];
             const uintptr_t next = reinterpret_cast<const uintptr_t*>(fp)[0];
             const std::string d = ctx->image->describeAddress(ret);
-            if (d.rfind("image+", 0) == 0) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
+            if (isCodeLoc(d)) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
             if (next <= fp) break;
             fp = next;
         }
@@ -409,7 +412,7 @@ void guestFatal(const std::string& message) {
                 const uintptr_t ret = reinterpret_cast<const uintptr_t*>(fp)[1];
                 const uintptr_t next = reinterpret_cast<const uintptr_t*>(fp)[0];
                 const std::string d = tl_ctx->image->describeAddress(ret);
-                if (d.rfind("image+", 0) == 0) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
+                if (isCodeLoc(d)) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
                 if (next <= fp) break;
                 fp = next;
             }
@@ -432,7 +435,7 @@ void guestFatal(const std::string& message) {
             const uintptr_t ret = reinterpret_cast<const uintptr_t*>(fp)[1];
             const uintptr_t next = reinterpret_cast<const uintptr_t*>(fp)[0];
             const std::string d = tl_ctx->image->describeAddress(ret);
-            if (d.rfind("image+", 0) == 0) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
+            if (isCodeLoc(d)) { trace += (trace.empty() ? "" : ", ") + d; ++shown; }
             if (next <= fp) break;
             fp = next;
         }
