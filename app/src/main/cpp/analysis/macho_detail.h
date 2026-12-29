@@ -95,6 +95,9 @@ struct MachODetail {
     std::vector<std::string> objcClassNames;  // __objc_classname (capped; may include protocol names)
     bool hasObjc = false;
     bool hasSwift = false;
+    uint32_t swiftTypeCount = 0;      // __swift5_types entries (4 bytes each)
+    uint32_t swiftProtocolCount = 0;  // __swift5_protos entries
+    std::vector<std::string> swiftLibs;  // linked libswift*.dylib install names
 
     std::vector<std::string> notes;  // limits hit, things skipped
 };

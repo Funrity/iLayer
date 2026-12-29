@@ -147,6 +147,9 @@ void detailJson(std::string& o, const MachODetail& d) {
     num(o, "importedClassCount", d.importedClassCount); o += ',';
     boolean(o, "hasObjc", d.hasObjc); o += ',';
     boolean(o, "hasSwift", d.hasSwift); o += ',';
+    num(o, "swiftTypeCount", d.swiftTypeCount); o += ',';
+    num(o, "swiftProtocolCount", d.swiftProtocolCount); o += ',';
+    strArray(o, "swiftLibs", d.swiftLibs); o += ',';
     num(o, "objcClassCount", d.objcClassCount); o += ',';
     num(o, "objcCategoryCount", d.objcCategoryCount); o += ',';
     num(o, "objcProtocolCount", d.objcProtocolCount); o += ',';

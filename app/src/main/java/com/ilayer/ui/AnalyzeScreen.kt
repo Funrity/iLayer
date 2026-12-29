@@ -456,7 +456,7 @@ private fun DetailView(d: MachODetail) {
             DetailLine(
                 (if (d.hasObjc) "Objective-C: ${d.objcClassCount} classes, ${d.objcCategoryCount} categories, " +
                     "${d.objcProtocolCount} protocols, ${d.objcSelectorCount} selector names" else "") +
-                    if (d.hasSwift) (if (d.hasObjc) "\n" else "") + "Swift metadata present" else "",
+                    if (d.hasSwift) (if (d.hasObjc) "\n" else "") + "Swift: ${d.swiftTypeCount} types, ${d.swiftProtocolCount} protocols" else "",
             )
             if (d.objcClassNames.isNotEmpty()) DetailLine("classes: " + d.objcClassNames.take(20).joinToString(" "))
         }

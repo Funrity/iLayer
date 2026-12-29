@@ -701,6 +701,32 @@ void testThreadPrimitives() {
     CHECK(create(&th, nullptr, [](void*) -> void* { return nullptr; }, nullptr) != 0);
 }
 
+void testCxxShims() {
+    LibSystemShim shim;
+    auto fn = [&](const char* n) { void* f = shim.resolve("", n); CHECK(f != nullptr); return f; };
+    auto nw = reinterpret_cast<void* (*)(unsigned long)>(fn("__Znwm"));
+    auto del = reinterpret_cast<void (*)(void*)>(fn("__ZdlPv"));
+    void* p = nw(100);
+    CHECK(p != nullptr);
+    std::memset(p, 1, 100);
+    del(p);
+    auto nwa = reinterpret_cast<void* (*)(unsigned long, unsigned long)>(fn("__ZnwmSt11align_val_t"));
+    void* q = nwa(64, 64);
+    CHECK((reinterpret_cast<uintptr_t>(q) & 63) == 0);
+    reinterpret_cast<void (*)(void*, unsigned long)>(fn("__ZdlPvSt11align_val_t"))(q, 64);
+    auto acq = reinterpret_cast<int (*)(uint64_t*)>(fn("___cxa_guard_acquire"));
+    auto rel = reinterpret_cast<void (*)(uint64_t*)>(fn("___cxa_guard_release"));
+    uint64_t g = 0;
+    CHECK(acq(&g) == 1);
+    rel(&g);
+    CHECK(acq(&g) == 0);
+    auto np = reinterpret_cast<unsigned long (*)(unsigned long)>(fn("__ZNSt3__112__next_primeEm"));
+    CHECK(np(0) == 2);
+    CHECK(np(14) == 17);
+    CHECK(np(17) == 17);
+    CHECK(reinterpret_cast<int (*)(void (*)(void*), void*)>(fn("__tlv_atexit"))(nullptr, nullptr) == 0);
+}
+
 void testNet() {
     // sockets, pipes and the kqueue emulation, driven through the shim like guest code would
     LibSystemShim shim;
@@ -1104,6 +1130,7 @@ int main() {
     testBatch();
     testThreadPrimitives();
     testNet();
+    testCxxShims();
     testCarRobust();
     testObjcRegistration();
     testSelfTest();

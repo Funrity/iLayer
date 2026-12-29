@@ -419,7 +419,10 @@ MachODetail analyzeMachO(const ByteSource& src, const MachOSlice& slice) {
             return true;
         });
     }
+    if (const MachOSection* s = findSection("__swift5_types")) d.swiftTypeCount = static_cast<uint32_t>(std::min<uint64_t>(s->size / 4, 0xFFFFFFFFu));
+    if (const MachOSection* s = findSection("__swift5_protos")) d.swiftProtocolCount = static_cast<uint32_t>(std::min<uint64_t>(s->size / 4, 0xFFFFFFFFu));
     for (const auto& lib : d.dylibs) {
+        if (lib.name.find("libswift") != std::string::npos && d.swiftLibs.size() < 32) d.swiftLibs.push_back(lib.name);
         if (lib.name.find("libobjc") != std::string::npos) d.hasObjc = true;
         if (lib.name.find("libswift") != std::string::npos) d.hasSwift = true;
     }

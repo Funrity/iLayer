@@ -60,11 +60,13 @@ void analyzeIpa(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx) 
     if (apps.size() > 1) r.warn("The IPA contains " + std::to_string(apps.size()) + " app bundles; only the first is analyzed.");
 
     // Bundle contents overview.
-    std::set<std::string> frameworks, plugins;
+    std::set<std::string> frameworks, plugins, swiftBundled;
     bool hasProvision = false, hasCodeSig = false;
     for (const auto& e : zip.entries()) {
         if (e.name.rfind(appDir + "/", 0) != 0) continue;
         const std::string rest = e.name.substr(appDir.size() + 1);
+        if (rest.rfind("Frameworks/libswift", 0) == 0 && rest.find('/', 11) == std::string::npos)
+            swiftBundled.insert(rest.substr(11));
         if (rest.rfind("Frameworks/", 0) == 0) {
             const size_t s = rest.find('/', 11);
             if (s != std::string::npos) frameworks.insert(rest.substr(11, s - 11));
@@ -199,6 +201,19 @@ void analyzeIpa(const ZipArchive& zip, AnalysisReport& r, AnalysisContext& ctx) 
         auto det = std::make_shared<MachODetail>(analyzeMachO(*exeSource, *s));
         det->allImportedFunctions.clear();
         det->allImportedClasses.clear();
+        if (det->hasSwift) {
+            std::string v = std::to_string(det->swiftTypeCount) + " types, " + std::to_string(det->swiftProtocolCount) + " protocols; ";
+            if (!swiftBundled.empty()) {
+                v += "Swift libraries are bundled in the app (" + std::to_string(swiftBundled.size()) + " files)";
+                r.info("This is a Swift app that carries its own Swift runtime (libswiftCore.dylib and friends). iLayer can try to load those libraries; Swift support is experimental.");
+            } else if (!det->swiftLibs.empty()) {
+                v += "Swift libraries come from the system (iOS 12.2+ ABI); they live in the dyld shared cache";
+                r.warn("This Swift app uses the Swift runtime from the system (dyld shared cache), which iLayer does not have yet.");
+            } else {
+                v += "no libswift dependency found";
+            }
+            r.fact("Swift", v);
+        }
         cand.detail = std::move(det);
     }
 
