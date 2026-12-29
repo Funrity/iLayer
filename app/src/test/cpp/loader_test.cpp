@@ -738,7 +738,27 @@ void testNet() {
     auto wr = reinterpret_cast<long (*)(int, const void*, unsigned long)>(fn("_write"));
     auto rd = reinterpret_cast<long (*)(int, void*, unsigned long)>(fn("_read"));
     auto cl = reinterpret_cast<int (*)(int)>(fn("_close"));
-    auto fcntl = reinterpret_cast<int (*)(int, int, long)>(fn("_fcntl"));
+    void* fcntlFn = fn("_fcntl");
+    // Darwin arm64 passes variadic arguments on the stack; emulate that caller on aarch64.
+    auto fcntl = [fcntlFn](int fd, int cmd, long arg) -> int {
+#if defined(__aarch64__)
+        register long x0 asm("x0") = fd;
+        register long x1 asm("x1") = cmd;
+        register long a2 = arg;
+        asm volatile(
+            "sub sp, sp, #16\n\t"
+            "str %[a2], [sp]\n\t"
+            "blr %[f]\n\t"
+            "add sp, sp, #16\n\t"
+            : "+r"(x0)
+            : "r"(x1), [a2] "r"(a2), [f] "r"(fcntlFn)
+            : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+        return static_cast<int>(x0);
+#else
+        return reinterpret_cast<int (*)(int, int, long)>(fcntlFn)(fd, cmd, arg);
+#endif
+    };
     auto pton = reinterpret_cast<int (*)(int, const char*, void*)>(fn("_inet_pton"));
     auto gai = reinterpret_cast<int (*)(const char*, const char*, const void*, void**)>(fn("_getaddrinfo"));
     auto freeai = reinterpret_cast<void (*)(void*)>(fn("_freeaddrinfo"));
