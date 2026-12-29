@@ -512,9 +512,9 @@ int n_fcntl(int fd, int cmd, long arg) {
             return static_cast<int>(NETCALL(fcntl(fd, F_SETFL, f)));
         }
         case 1: return fcntl(fd, F_GETFD);
-        case 2: return fcntl(fd, F_SETFD, static_cast<int>(arg));
+        case 2: return fcntl(fd, F_SETFD, (arg & 1) ? FD_CLOEXEC : 0);  // only FD_CLOEXEC exists (and FORTIFY aborts on anything else)
         case 0: {  // F_DUPFD
-            const int n = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
+            const int n = fcntl(fd, F_DUPFD_CLOEXEC, arg < 0 || arg > 100000 ? 0 : static_cast<int>(arg));
             if (n >= 0) track(n);
             return n;
         }
@@ -532,6 +532,11 @@ int n_ioctl(int fd, unsigned long req, void* arg) {
     g_guestErrno = 25;
     return -1;
 }
+// fcntl and ioctl are variadic: on Darwin arm64 their last argument is on the stack, not in a register. The stubs below
+// (same trick as for printf) hand a pointer to the stack slots to these functions.
+int ilayer_net_fcntl_va(int fd, int cmd, const uint64_t* va) { return n_fcntl(fd, cmd, static_cast<long>(va[0])); }
+int ilayer_net_ioctl_va(int fd, unsigned long req, const uint64_t* va) { return n_ioctl(fd, req, reinterpret_cast<void*>(va[0])); }
+
 int n_dup(int fd) {
     if (!netIsHostFd(fd)) { g_guestErrno = 9; return -1; }
     const int n = dup(fd);
@@ -756,6 +761,13 @@ int netClose(int fd) {
     return static_cast<int>(NETCALL(close(fd)));
 }
 
+#if defined(__aarch64__)
+extern "C" void ilayer_net_va_fcntl();
+extern "C" void ilayer_net_va_ioctl();
+__asm__(".text\n.p2align 4\n.globl ilayer_net_va_fcntl\n.type ilayer_net_va_fcntl, %function\nilayer_net_va_fcntl:\n  mov x2, sp\n  b ilayer_net_fcntl_va\n"
+        ".p2align 4\n.globl ilayer_net_va_ioctl\n.type ilayer_net_va_ioctl, %function\nilayer_net_va_ioctl:\n  mov x2, sp\n  b ilayer_net_ioctl_va\n");
+#endif
+
 void registerNetShims(std::map<std::string, void*>& m) {
     auto P = [](auto* f) { return reinterpret_cast<void*>(f); };
     m["_socket"] = P(&n_socket);
@@ -774,8 +786,13 @@ void registerNetShims(std::map<std::string, void*>& m) {
     m["_shutdown"] = P(&n_shutdown);
     m["_setsockopt"] = P(&n_setsockopt);
     m["_getsockopt"] = P(&n_getsockopt);
-    m["_fcntl"] = P(&n_fcntl);
+#if defined(__aarch64__)
+    m["_fcntl"] = P(&ilayer_net_va_fcntl);
+    m["_ioctl"] = P(&ilayer_net_va_ioctl);
+#else
+    m["_fcntl"] = P(&n_fcntl);  // host tests call it like an ordinary function
     m["_ioctl"] = P(&n_ioctl);
+#endif
     m["_dup"] = P(&n_dup);
     m["_poll"] = P(&n_poll);
     m["_select"] = P(&n_select);
