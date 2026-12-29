@@ -647,7 +647,7 @@ int n_kevent(int kqfd, const DKevent* changes, int nchanges, DKevent* events, in
         kq->pending.emplace_back(out.begin() + static_cast<long>(cap), out.end());
         out.resize(cap);
     }
-    std::memcpy(events, out.data(), out.size());
+    if (!out.empty()) std::memcpy(events, out.data(), out.size());
     return static_cast<int>(out.size() / sizeof(DKevent));
 }
 
